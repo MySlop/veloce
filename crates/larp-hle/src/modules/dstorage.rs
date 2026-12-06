@@ -1248,7 +1248,12 @@ impl Lanes {
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind (looked at before the lane is borrowed).
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return 0; // gone (`close` removed it): nothing of the batch runs
+            // Gone: a `close` ran whole between the caller's drain and this
+            // lock. Nothing of the batch runs, so its ranges, indexed at
+            // enqueue, go as for a closed lane below (else the pager would
+            // take them as written to for the rest of the run).
+            self.unindex(&commands);
+            return 0;
         };
         if !self
             .lanes
@@ -1261,10 +1266,7 @@ impl Lanes {
             // Closed: the batch never runs. Its ranges were indexed at
             // enqueue, so unindex them here (the commands go when `commands`
             // drops at this function's end).
-            let mut ranges = ranges(&self.destinations);
-            for command in &commands {
-                ranges.remove(command_destination(command));
-            }
+            self.unindex(&commands);
             return 0;
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
@@ -1301,6 +1303,15 @@ impl Lanes {
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
         reads
+    }
+
+    /// Takes the ranges of commands that will never run out of the index
+    /// of reads in flight (they were indexed at enqueue, [`queue`]).
+    fn unindex(&self, commands: &[Command]) {
+        let mut ranges = ranges(&self.destinations);
+        for command in commands {
+            ranges.remove(command_destination(command));
+        }
     }
 
     /// Ends a queue's hold on what it had not started: nothing enqueued
@@ -2554,6 +2565,34 @@ mod queue_tests {
         assert_eq!(priority_from(Some("-15")), -2, "clamped");
         assert_eq!(priority_from(Some("high")), 0, "not a number: normal");
         assert_eq!(priority_from(Some("")), 0);
+    }
+
+    /// A submit whose queue a `close` removed between the submit's drain
+    /// and its lock (the two from different threads of the title) leaves
+    /// none of the batch's ranges indexed: the pager may hand them out.
+    #[test]
+    fn a_batch_submitted_to_a_queue_closed_meanwhile_leaves_no_range_in_flight() {
+        let mut lanes = lanes(STAGING);
+        let at = 0x7000_0000usize;
+        let request = Request {
+            options: MEMORY_SOURCE,
+            destination: at as *mut c_void,
+            _page_offset: 0,
+            destination_size: 4096,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 4096,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        // Indexed at enqueue, as `queue` does; lane 7 was never made or is
+        // gone (closed and removed).
+        ranges(&lanes.destinations).add(request.address_destination());
+        assert!(ranges(&lanes.destinations).meets(at, 4096));
+        let reads = lanes.submit(7, vec![Command::Read(request, None)], false);
+        assert_eq!(reads, 0);
+        assert!(!ranges(&lanes.destinations).meets(at, 4096), "the range of a batch that never runs stays in flight");
     }
 
     /// A `Lanes` for the scheduler's own tests.
