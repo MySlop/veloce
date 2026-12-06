@@ -131,7 +131,7 @@ type Factory = *const Object;
 /// title's archive reads are scattered through its packs, so the host's
 /// sequential read-ahead would only fetch bytes the next request does not
 /// name. It leaves the file cache alone (`FILE_FLAG_NO_BUFFERING` is only
-/// for a read past it, [`read_direct`]).
+/// for a read past it, [`read_direct_source`]).
 extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
@@ -398,14 +398,23 @@ impl File {
     }
 }
 
-/// A number for this thread, in the order the threads first read: the slot of
-/// its own handle ([`File::other_handle`]).
+thread_local! {
+    /// This thread's number ([`this_thread`]); `usize::MAX` until it has one.
+    static ME: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// A number for this thread: the slot of its own handle
+/// ([`File::other_handle`]). A worker's is its index ([`scheduler`] gives it
+/// before any read), so the workers never share a slot; any other thread
+/// that reads takes the next number in the order threads first read.
 fn this_thread() -> usize {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    thread_local! {
-        static ME: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    ME.with(|me| *me)
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    ME.with(|me| {
+        if me.get() == usize::MAX {
+            me.set(NEXT.fetch_add(1, Ordering::Relaxed));
+        }
+        me.get()
+    })
 }
 
 /// The flags a worker's handle is opened again with, for a read as `io` says.
@@ -514,38 +523,6 @@ fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io
             Some(code) if code == ERROR_HANDLE_EOF as i32 => Ok(0),
             _ => Err(error),
         }
-    })
-}
-
-/// A read past the file cache, the fallback for a raw read: of the whole
-/// sectors around the bytes, into a buffer of this thread's unless `out` takes
-/// them as they are. [`read_direct_source`] is what every read here uses (no
-/// copy, no cap); this stays the plain, threaded fallback for a read a caller
-/// passes straight through, and is not reached from the paths this layer
-/// serves.
-#[allow(dead_code)]
-fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    /// Read at a time.
-    const MOST: usize = 1 << 20;
-    let sector = SECTOR as u64;
-    if offset.is_multiple_of(sector)
-        && out.len().is_multiple_of(SECTOR)
-        && (out.as_ptr() as usize).is_multiple_of(SECTOR)
-    {
-        return read_overlapped(file, out, offset);
-    }
-    thread_local! {
-        static BUFFER: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; MOST + SECTOR]);
-    }
-    BUFFER.with_borrow_mut(|buffer| {
-        let skip = buffer.as_ptr().align_offset(SECTOR);
-        let before = (offset % sector) as usize;
-        let len = (before + out.len()).next_multiple_of(SECTOR).min(MOST);
-        let aligned = &mut buffer[skip..skip + len];
-        let read = read_overlapped(file, aligned, offset - before as u64)?;
-        let n = read.saturating_sub(before).min(out.len());
-        out[..n].copy_from_slice(&aligned[before..before + n]);
-        Ok(n)
     })
 }
 
@@ -1001,11 +978,13 @@ fn scheduler() -> Option<&'static Scheduler> {
         let workers = workers();
         let priority = priority();
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
                         crate::modules::placement::background_thread();
+                        // Its own handle's slot (`this_thread`).
+                        ME.with(|me| me.set(i));
                         // Set before any work: the worker takes the priority
                         // the switch names for the whole of its life.
                         #[cfg(windows)]
@@ -2853,7 +2832,7 @@ mod queue_tests {
     /// request's bytes are named in it.
     #[test]
     fn a_direct_source_read_is_zero_copy_and_aligned() {
-        // Well past the 1 MiB `read_direct` reads at a time: one read, no cap.
+        // Well past 1 MiB: one read, no cap.
         let plain: Vec<u8> = (0..(3 << 20) + 400_000)
             .map(|i| (i * 7 + i / 251) as u8)
             .collect();
