@@ -877,19 +877,36 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
+    static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let stale_before = crate::poolheap::take_stale_before();
+    let ended_now = crate::descriptor::ended_count();
+    let last_ended = LAST_ENDED.load(Ordering::Relaxed);
     if stale_before > 0 {
         let (tex_n, tex_bytes) = crate::resource::migrate_stale_pool_textures(stale_before);
         let buf_n = crate::shadow::evict_pool_before(stale_before);
         let slot_n = crate::descriptor::unmake_stale_pool(stale_before);
+        LAST_ENDED.store(ended_now, Ordering::Relaxed);
+        LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
+        let ended_n = crate::descriptor::unmake_ended_views();
         tracing::info!(
             before = stale_before,
             migrated_textures = tex_n,
             migrated_mb = tex_bytes >> 20,
             evicted_shadows = buf_n,
             unmade_pool_slots = slot_n,
+            unmade_ended_slots = ended_n,
             "alias pool: evicted stale references to superseded pool heap(s)"
         );
+    } else if ended_now > last_ended
+        && (ended_now >= last_ended + 32 || now >= LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed) + 5000)
+    {
+        LAST_ENDED.store(ended_now, Ordering::Relaxed);
+        LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
+        let ended_n = crate::descriptor::unmake_ended_views();
+        if ended_n > 0 {
+            tracing::debug!(unmade_ended_slots = ended_n, "descriptor: unmade slots for ended views");
+        }
     }
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
