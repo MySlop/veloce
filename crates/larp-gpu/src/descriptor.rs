@@ -309,6 +309,20 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Unmakes shader-visible descriptor slots across all registered heaps that
+/// hold a host resource from a superseded alias pool heap (`1 <= p < before`).
+pub(crate) fn unmake_stale_pool(before: u64) -> usize {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut total = 0;
+    for &(_, _, h) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        if let Some(Some(host)) = unsafe { &*(h as *const Heap) }.host.get() {
+            total += host.unmake_stale_pool(before);
+        }
+    }
+    total
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
