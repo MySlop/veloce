@@ -115,10 +115,12 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`], plus a reserve while DLSS frame
-    /// generation is active on a card under [`SHARE_UNDER`].
+    /// it, at least [`MARGIN_LEAST`] (or [`MARGIN_SMALL_CARD`] on cards
+    /// under [`SHARE_UNDER`] to stay below the WDDM eviction cliff), plus
+    /// a reserve while DLSS frame generation is active.
     pub(crate) fn target(&self) -> u64 {
-        let base = (self.budget / 16).max(MARGIN_LEAST);
+        let min_margin = if self.budget < SHARE_UNDER { MARGIN_SMALL_CARD } else { MARGIN_LEAST };
+        let base = (self.budget / 16).max(min_margin);
         let fg = if self.budget < SHARE_UNDER && crate::dlssfg::asked_count() > 0 {
             MARGIN_DLSS_FG
         } else {
@@ -143,6 +145,9 @@ impl Figures {
 
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
+/// Larger margin on <= 8 GB cards so `mips::Store::trim` sheds cold textures
+/// gently before Windows WDDM triggers 250-500 ms PCIe eviction stalls (~6.5 GB).
+const MARGIN_SMALL_CARD: u64 = 768 << 20;
 /// Extra headroom kept under the target on cards below [`SHARE_UNDER`] when
 /// DLSS frame generation is active, so Streamline does not hit error 39.
 const MARGIN_DLSS_FG: u64 = 1024 << 20;
