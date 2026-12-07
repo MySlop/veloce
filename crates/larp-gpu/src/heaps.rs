@@ -115,7 +115,10 @@ impl Bucket {
             Bucket::CardPersistent => {
                 if small { HEAP_SMALL_PERSISTENT } else { HEAP_LARGE_PERSISTENT }
             }
-            Bucket::Upload | Bucket::ReadBack | Bucket::Shared => HEAP,
+            // Placed buffers in Upload/ReadBack/Shared are capped at `MOST`
+            // (32 MiB), so 32 MiB heaps avoid 128 MiB synchronous CreateHeap
+            // and shared-memory churn spikes on the submit thread.
+            Bucket::Upload | Bucket::ReadBack | Bucket::Shared => MOST,
         }
     }
 
