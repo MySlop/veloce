@@ -655,9 +655,6 @@ struct Lanes {
     clock: [u64; 3],
     now: u64,
     lane_now: [u64; 3],
-    /// Submitted reads waiting or running, over all queues, kept as reads
-    /// move through those states: `/report`'s depth is O(1).
-    pending: usize,
     /// Blocked in a full queue's wait or in [`close_lane`] right now. Zero
     /// means there is none to wake, so a finished request skips the notify.
     finished_waiters: usize,
@@ -919,8 +916,9 @@ fn workers_from(value: Option<&str>, all: usize, baseline: usize) -> usize {
 
 /// The priority each worker thread takes on startup
 /// (`LARP_DSTORAGE_PRIORITY`): the Win32 `THREAD_PRIORITY` value, clamped
-/// to -2..=2 (below normal, below normal, normal, above normal, highest).
-/// Unset: 0, normal priority. Read once, when the scheduler first starts.
+/// to -2..=2 (lowest, below normal, normal, above normal, highest).
+/// Unset: -1, below normal (keeping decompression below title threads, as
+/// #1549). Read once, when the scheduler first starts.
 fn priority() -> i32 {
     static PRIORITY: OnceLock<i32> = OnceLock::new();
     *PRIORITY.get_or_init(|| {
@@ -935,12 +933,12 @@ fn priority() -> i32 {
     })
 }
 
-/// [`priority`] from the switch's value: unset or not a number is normal
-/// priority, and anything else is clamped to -2..=2.
+/// [`priority`] from the switch's value: unset or not a number is below
+/// normal (-1), and anything else is clamped to -2..=2.
 fn priority_from(value: Option<&str>) -> i32 {
     value
         .and_then(|v| v.trim().parse::<i32>().ok())
-        .unwrap_or(0)
+        .unwrap_or(-1)
         .clamp(-2, 2)
 }
 
@@ -965,7 +963,6 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
-                    pending: 0,
                     finished_waiters: 0,
                 }),
                 destinations,
@@ -1051,14 +1048,6 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
-    }
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -1202,8 +1191,6 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
-        // The read is done: it counts as waiting or running no more.
-        self.pending = self.pending.saturating_sub(1);
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             if let Some(dest) = lane.running.remove(&job.seq) {
                 ranges(&self.destinations).remove(dest);
@@ -1278,7 +1265,6 @@ impl Lanes {
         lane.unsubmitted
             .in_flight
             .fetch_add(held, Ordering::Relaxed);
-        self.pending += reads;
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
         reads
@@ -1313,7 +1299,6 @@ impl Lanes {
         lane.closed = true;
         // Nothing more is enqueued from here on.
         lane.unsubmitted.closed.store(true, Ordering::Release);
-        let cleared = lane.reads.len();
         let mut ranges = ranges(&self.destinations);
         for (_, r, _, into) in lane.reads.drain(..) {
             ranges.remove(r.address_destination());
@@ -1328,7 +1313,6 @@ impl Lanes {
         lane.unsubmitted
             .in_flight
             .store(lane.running.len(), Ordering::Relaxed);
-        self.pending = self.pending.saturating_sub(cleared);
         Some(Arc::clone(&lane.unsubmitted))
     }
 }
@@ -2531,19 +2515,19 @@ mod queue_tests {
         assert_eq!(workers_from(Some(""), 16, 6), 6, "empty: baseline");
     }
 
-    /// The priority switch: unset is normal (0), and anything else is clamped
-    /// to -2..=2, the Win32 thread priorities around normal.
+    /// The priority switch: unset is below normal (-1), and anything else is
+    /// clamped to -2..=2, the Win32 thread priorities around normal.
     #[test]
     fn the_priority_switch_is_clamped_around_normal() {
-        assert_eq!(priority_from(None), 0, "unset: normal");
+        assert_eq!(priority_from(None), -1, "unset: below normal");
         assert_eq!(priority_from(Some("2")), 2, "highest");
-        assert_eq!(priority_from(Some("-2")), -2, "below normal");
-        assert_eq!(priority_from(Some("0")), 0);
+        assert_eq!(priority_from(Some("-2")), -2, "lowest");
+        assert_eq!(priority_from(Some("0")), 0, "normal");
         assert_eq!(priority_from(Some(" -1 ")), -1, "trimmed");
         assert_eq!(priority_from(Some("7")), 2, "clamped");
         assert_eq!(priority_from(Some("-15")), -2, "clamped");
-        assert_eq!(priority_from(Some("high")), 0, "not a number: normal");
-        assert_eq!(priority_from(Some("")), 0);
+        assert_eq!(priority_from(Some("high")), -1, "not a number: below normal");
+        assert_eq!(priority_from(Some("")), -1);
     }
 
     /// A submit whose queue a `close` removed between the submit's drain
@@ -2588,32 +2572,8 @@ mod queue_tests {
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
-            pending: 0,
             finished_waiters: 0,
         }
-    }
-
-    /// Enqueues a read on a lane, as `try_enqueue` does (the tests' lanes are
-    /// large, so a push never finds them full).
-    fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
-        let mut r = Request {
-            options,
-            destination: std::ptr::null_mut(),
-            _page_offset: 0,
-            destination_size: size,
-            source: std::ptr::null(),
-            offset: 0,
-            source_size: 0,
-            intermediate_size: 0,
-            tag: 0,
-            name: std::ptr::null(),
-        };
-        r.source_size = size;
-        let shared = Arc::clone(&lanes.lanes[&id].unsubmitted);
-        assert!(matches!(
-            try_enqueue(&shared, Command::Read(r, None)),
-            Room::Open
-        ));
     }
 
     /// Submits a lane's enqueued commands as the title's submit does.
@@ -2621,44 +2581,6 @@ mod queue_tests {
         let shared = Arc::clone(&lanes.lanes[&id].unsubmitted);
         let commands = take_commands(&shared);
         lanes.submit(id, commands, false)
-    }
-
-    /// `pending` is kept as commands are submitted, finish and are cleared by
-    /// a close: `/report`'s depth reads it instead of walking every lane.
-    #[test]
-    fn pending_is_counted_as_reads_move_through_their_stages() {
-        let mut lanes = lanes(STAGING);
-        lanes.lanes.insert(0, Lane::new(0, 64));
-        lanes.lanes.insert(1, Lane::new(0, 64));
-        assert_eq!(lanes.pending, 0);
-        read(&mut lanes, 0, 0, 16);
-        read(&mut lanes, 0, 0, 16);
-        read(&mut lanes, 1, 0, 16);
-        assert_eq!(lanes.pending, 0, "none submitted yet");
-        assert_eq!(submitted(&mut lanes, 0), 2, "two reads");
-        assert_eq!(submitted(&mut lanes, 1), 1);
-        assert_eq!(lanes.pending, 3, "+reads on submit");
-        let first = lanes.start().unwrap();
-        let second = lanes.start().unwrap();
-        assert_eq!(lanes.pending, 3, "starting is not finishing");
-        lanes.finish(&first, Ok(()));
-        assert_eq!(lanes.pending, 2, "-1 on finish");
-        lanes.finish(&second, Ok(()));
-        assert_eq!(lanes.pending, 1);
-        // A close clears what was not started; the running read still counts
-        // until it finishes.
-        let running = lanes.start().unwrap();
-        read(&mut lanes, 0, 0, 16);
-        submitted(&mut lanes, 0);
-        assert_eq!(lanes.pending, 2);
-        let shared = lanes.closed(0).expect("a lane");
-        assert_eq!(lanes.pending, 1, "-cleared reads on close");
-        assert!(
-            shared.closed.load(Ordering::Acquire),
-            "nothing is enqueued on a closed queue"
-        );
-        lanes.finish(&running, Ok(()));
-        assert_eq!(lanes.pending, 0, "the last read running is counted out");
     }
 
     /// A finished request wakes a full queue's waiters only when there is one:
