@@ -7487,17 +7487,18 @@ impl Host {
     }
 
     /// Copies surviving textures out of a superseded alias pool heap into
-    /// their fresh committed replacements on the graphics queue.
+    /// their fresh committed replacements on the graphics queue. Returns `true`
+    /// only when the copy command list was actually submitted to the queue.
     pub(crate) fn copy_migrated_textures(
         &self,
         pairs: &[(std::sync::Arc<crate::resource::HostTexture>, ID3D12Resource, Vec<([u32; 6], u32)>)],
-    ) {
+    ) -> bool {
         if pairs.is_empty() {
-            return;
+            return true;
         }
         let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         let Some((lease, list)) = self.small_list() else {
-            return;
+            return false;
         };
         let mut to_copy = Vec::new();
         let mut after_copy = Vec::new();
@@ -7529,10 +7530,11 @@ impl Host {
         };
         if let Err(e) = sent {
             tracing::warn!(error = %e, "alias pool: failed to copy migrated textures");
-            return;
+            return false;
         }
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
+        true
     }
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {

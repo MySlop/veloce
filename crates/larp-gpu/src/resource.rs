@@ -1546,7 +1546,7 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
     let mut migrated_bytes = 0u64;
     let mut copy_pairs: Vec<(std::sync::Arc<HostTexture>, windows::Win32::Graphics::Direct3D12::ID3D12Resource, Vec<([u32; 6], u32)>)> =
         Vec::new();
-    let mut retired: Vec<std::sync::Arc<HostTexture>> = Vec::new();
+    let mut retired = Vec::new();
     {
         let all = textures();
         for &at in all.iter() {
@@ -1593,22 +1593,32 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
                 new_l.all = old_l.all;
                 new_l.each = old_l.each.clone();
             }
-            migrated += 1;
-            migrated_bytes += new_host.bytes;
             let new_arc = std::sync::Arc::new(new_host);
             let old_arc = std::sync::Arc::clone(old_host);
             let new_twin = twin.clone();
-            *made = Some((new_arc, new_twin));
             copy_pairs.push((old_arc.clone(), new_tex, old_layouts));
-            retired.push(old_arc);
-            crate::descriptor::texture_made(at);
+            retired.push((at, old_arc, new_arc, new_twin));
         }
     }
-    if !copy_pairs.is_empty() {
-        host_dev.copy_migrated_textures(&copy_pairs);
+    if copy_pairs.is_empty() || !host_dev.copy_migrated_textures(&copy_pairs) {
+        return (0, 0);
     }
-    for old in retired {
-        crate::host::retire(old);
+    for (at, old_arc, new_arc, new_twin) in retired {
+        // SAFETY: `at` is a live title `Resource` collected under `LIVE` above
+        // (we hold the host submission lock during `sweep()`).
+        let r = resource(at as This);
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let still_same = made
+            .as_ref()
+            .is_some_and(|(cur, _)| std::sync::Arc::ptr_eq(cur, &old_arc));
+        if still_same {
+            migrated += 1;
+            migrated_bytes += new_arc.bytes;
+            *made = Some((new_arc, new_twin));
+            drop(made);
+            crate::descriptor::texture_made(at);
+            crate::host::retire(old_arc);
+        }
     }
     (migrated, migrated_bytes)
 }
