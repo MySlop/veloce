@@ -1618,11 +1618,12 @@ impl Drop for Remapping {
 /// ([`title_memory_reading`]). Taken around the whole change, the unmapping
 /// and the mapping again, over all the bytes whose mapping it changes.
 ///
-/// The caller (`larp_hle` `XMemMapPhysicalPages`) holds its mapping table
-/// across this wait, so one change waiting for a reader holds up every
-/// other mapping call; the time spent here shows as "ms of them waiting for
-/// reads in place" in the mapping line of the frame report. The comment at
-/// the call has the steps that lift it.
+/// The caller (`larp_hle` `XMemMapPhysicalPages`) releases its mapping
+/// table across this wait and re-verifies the range under the table
+/// afterwards (retrying over the union if it grew), so a change waiting for
+/// a reader does not block unrelated mapping calls or `mapped_pages`; the
+/// time spent here shows as "ms of them waiting for reads in place" in the
+/// mapping line of the frame report.
 pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     use std::sync::atomic::Ordering::Relaxed;
     install_gap();
