@@ -162,7 +162,7 @@
         "look.start.prompts.label": "Düğme simgeleri",
         "look.start.sensitivity.about": "Fare hareketine göre kameranın dönme miktarı (varsayılan 1).",
         "look.start.sensitivity.label": "Fare hassasiyeti",
-        "look.start.stream_budget.about": "Oyunun doku ve geometri akıttığı bellek, konsolunki yerine: daha az belleği olan kartlarda düşürün.",
+        "look.start.stream_budget.about": "Doku ve geometri akışı hedefi. Belleği az kartlarda düşürün; oyun, harita gibi gerekli yüklemeler için toplam bellek havuzunu korur.",
         "look.start.stream_budget.label": "Akış bütçesi",
         "look.start.stretch.about": "Oranını şeritlerle korumak yerine tüm pencereyi görüntüyle doldurur.",
         "look.start.stretch.label": "Pencereye uzat",

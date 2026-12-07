@@ -76,6 +76,8 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 | **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = 2500` (8 GB cards: auto ≈2500 if unset) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = 1500` | DLSS Performance, Texture Detail -2, close browsers/overlays |
 
+`stream_budget` scales the title's texture and geometry category targets relative to its console streaming pool. The native **total** pool remains available for required loads, including map and phone resources: restricting that pool to the smaller category target can leave loading stuck. The setting is not a hard limit on VRAM or process memory; use `--card-budget` for the layer's card-memory budget. Existing numeric values keep the same category scaling.
+
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
 > Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.

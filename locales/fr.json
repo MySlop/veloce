@@ -165,7 +165,7 @@
         "look.start.prompts.label": "Icônes des boutons",
         "look.start.sensitivity.about": "Rotation de la caméra par mouvement de souris (1 par défaut).",
         "look.start.sensitivity.label": "Sensibilité de la souris",
-        "look.start.stream_budget.about": "Mémoire où le jeu charge textures et géométrie, au lieu de celle de la console : à baisser pour une carte avec moins de mémoire.",
+        "look.start.stream_budget.about": "Cible de chargement des textures et de la géométrie. À réduire si la carte a moins de mémoire ; le jeu conserve son pool total pour les chargements indispensables, comme la carte.",
         "look.start.stream_budget.label": "Budget de streaming",
         "look.start.stretch.about": "Remplit toute la fenêtre au lieu de garder les proportions avec des bandes.",
         "look.start.stretch.label": "Étirer à la fenêtre",

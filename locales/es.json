@@ -163,7 +163,7 @@
         "look.start.prompts.label": "Iconos de botones",
         "look.start.sensitivity.about": "Cuánto gira la cámara al mover el ratón (1 es el valor por defecto).",
         "look.start.sensitivity.label": "Sensibilidad del ratón",
-        "look.start.stream_budget.about": "Memoria en la que el juego carga texturas y geometría, en lugar de la de la consola: bájala en tarjetas con menos memoria.",
+        "look.start.stream_budget.about": "Objetivo de carga de texturas y geometría. Redúcelo si la tarjeta tiene menos memoria; el juego conserva su reserva total para cargas necesarias, como el mapa.",
         "look.start.stream_budget.label": "Presupuesto de streaming",
         "look.start.stretch.about": "Llena toda la ventana con la imagen en lugar de mantener su proporción con bandas.",
         "look.start.stretch.label": "Estirar a la ventana",

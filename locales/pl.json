@@ -161,7 +161,7 @@
         "look.start.prompts.label": "Ikony przycisków",
         "look.start.sensitivity.about": "Jak bardzo obraca się kamera przy ruchu myszy (1 to wartość domyślna warstwy).",
         "look.start.sensitivity.label": "Czułość myszy",
-        "look.start.stream_budget.about": "Pamięć, do której gra strumieniuje tekstury i geometrię, zamiast wartości z konsoli: zmniejsz ją dla karty z mniejszą ilością pamięci.",
+        "look.start.stream_budget.about": "Cel strumieniowania tekstur i geometrii. Zmniejsz dla karty z mniejszą pamięcią; gra zachowuje całą pulę na niezbędne operacje wczytywania, takie jak mapa.",
         "look.start.stream_budget.label": "Budżet strumieniowania",
         "look.start.stretch.about": "Wypełnia obrazem całe okno zamiast zachowywać proporcje z czarnymi pasami.",
         "look.start.stretch.label": "Rozciągnij do okna",

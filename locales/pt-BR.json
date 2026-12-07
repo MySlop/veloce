@@ -161,7 +161,7 @@
         "look.start.prompts.label": "Ícones de botões",
         "look.start.sensitivity.about": "Quanto a câmera gira com o movimento do mouse (1 é o padrão da camada).",
         "look.start.sensitivity.label": "Sensibilidade do mouse",
-        "look.start.stream_budget.about": "Memória onde o jogo carrega texturas e geometria por streaming, no lugar da do console: reduza para uma placa com menos memória.",
+        "look.start.stream_budget.about": "Meta de streaming de texturas e geometria. Reduza em placas com menos memória; o jogo mantém a reserva total para carregamentos necessários, como o mapa.",
         "look.start.stream_budget.label": "Limite de streaming",
         "look.start.stretch.about": "Preenche toda a janela com a imagem em vez de manter a proporção com barras.",
         "look.start.stretch.label": "Esticar para a janela",
