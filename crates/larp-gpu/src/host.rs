@@ -16540,6 +16540,9 @@ impl Host {
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
+            if present_wait_enabled() && late() {
+                relay_wait(WHY_MOST, |line| line.line.is_empty() && !line.settling);
+            }
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -16678,7 +16681,7 @@ impl Host {
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                     if present_wait_enabled() {
-                        relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= flown);
+                        relay_wait(WHY_MOST, |line| line.line.is_empty() && !line.settling);
                     }
                 }
             }
