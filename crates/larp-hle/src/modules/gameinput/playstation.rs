@@ -1720,6 +1720,17 @@ mod host {
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut write_failed = false;
+        // Rate-limit HID output reports so Bluetooth is never flooded by 250–500 Hz
+        // rumble/trigger/lightbar updates (which chokes Windows BT HID and causes
+        // "not answering" disconnects); stop/release transitions send immediately.
+        let write_interval = if bluetooth {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(8)
+        };
+        let mut last_write: Option<Instant> = None;
+        let mut missed_probes = 0u32;
+        let mut silent_windows = 0u32;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -1733,14 +1744,18 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            let output_dirty = wanted != sent || wanted_triggers != sent_triggers || need_lightbar;
+            let is_stop = (wanted == (0, 0) && sent != (0, 0))
+                || (wanted_triggers != sent_triggers
+                    && wanted_triggers.left[0] == 0x05
+                    && wanted_triggers.right[0] == 0x05);
+            let throttle_ready = last_write.is_none_or(|t| t.elapsed() >= write_interval);
+            if output_dirty
+                && (throttle_ready || (is_stop && !write_failed))
                 && reports.output > 0
                 && !wrote.is_null()
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = lightbar;
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1750,8 +1765,14 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
-                if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
-                {
+                let ok = write(handle, wrote, &report);
+                last_write = Some(Instant::now());
+                if ok {
+                    sent = wanted;
+                    sent_triggers = wanted_triggers;
+                    sent_lightbar = lightbar;
+                    write_failed = false;
+                } else if !write_failed && !RELEASING.load(Ordering::Acquire) {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -1794,6 +1815,8 @@ mod host {
                     if got == 0 {
                         break 'pad "read nothing";
                     }
+                    missed_probes = 0;
+                    silent_windows = 0;
                     break;
                 }
                 // SAFETY: plain query.
@@ -1812,18 +1835,28 @@ mod host {
                     }
                     break 'pad "exiting";
                 }
-                // Silent: whatever was held is not held any more, and the
-                // pad may be gone without the read failing.
-                touchpad.reset();
-                set(None, Some(None));
-                if !full_reports(handle, kind, &mut reports.feature) {
-                    // SAFETY: cancel the read and wait for it to end, so
-                    // nothing writes into the input buffer once we return.
-                    unsafe {
-                        CancelIoEx(handle, &overlapped);
-                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                // Tolerate brief Bluetooth quiet windows and probe hiccups
+                // instead of disconnecting on the first missed feature report.
+                silent_windows = silent_windows.saturating_add(1);
+                if full_reports(handle, kind, &mut reports.feature) {
+                    missed_probes = 0;
+                    if silent_windows >= 2 {
+                        touchpad.reset();
+                        set(None, Some(None));
                     }
-                    break 'pad "not answering";
+                } else {
+                    missed_probes = missed_probes.saturating_add(1);
+                    touchpad.reset();
+                    set(None, Some(None));
+                    if missed_probes >= 4 {
+                        // SAFETY: cancel the read and wait for it to end, so
+                        // nothing writes into the input buffer once we return.
+                        unsafe {
+                            CancelIoEx(handle, &overlapped);
+                            GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                        }
+                        break 'pad "not answering";
+                    }
                 }
             }
             let report = &reports.input[..got as usize];
