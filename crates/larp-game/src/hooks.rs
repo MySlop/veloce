@@ -1306,6 +1306,7 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    pub entitlement: Option<Entitlement>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2031,6 +2032,19 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    entitlement: Some(Entitlement {
+        // sub rsp, 28h ; cmp ecx, 0x0b119f6d
+        func: Function {
+            rva: 0x22D_1520,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0x81, 0xF9, 0x6D, 0x9F, 0x11, 0x0B],
+            rip_relative: &[],
+        },
+        // sub rsp, 28h ; cmp ecx, 0x0b119f6d ; jz +1ch ; mov r8d, ecx ; cmp ecx, 0x96f02ee6 ; jnz +15h
+        head: &[
+            0x48, 0x83, 0xEC, 0x28, 0x81, 0xF9, 0x6D, 0x9F, 0x11, 0x0B, 0x74, 0x1C, 0x41, 0x89, 0xC8, 0x81, 0xF9, 0xE6,
+            0x2E, 0xF0, 0x96, 0x75, 0x15,
+        ],
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2067,6 +2081,17 @@ pub struct FirstPerson {
     pub view_mode_at: usize,
 }
 
+/// The title's entitlement lookup (`extern "system" fn(u32) -> u8`), detoured
+/// to unlock edition/DLC entitlement checks while preserving special-case
+/// hashes (`0x0b119f6d` and `0x96f02ee6`) via the original trampoline.
+#[derive(Debug, Clone, Copy)]
+pub struct Entitlement {
+    pub func: Function,
+    /// Full leading byte signature verified against the mapped image before
+    /// placing the detour (starts with `func.entry`).
+    pub head: &'static [u8],
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2095,5 +2120,17 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn entitlement_head_starts_with_displaced_entry() {
+        let e = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.entitlement)
+            .expect("the build's entitlement hook");
+        assert_eq!(e.func.rva, 0x22D_1520);
+        assert_eq!(e.func.entry.len(), 10);
+        assert!(e.func.rip_relative.is_empty());
+        assert_eq!(e.head.len(), 23);
+        assert!(e.head.starts_with(e.func.entry));
     }
 }

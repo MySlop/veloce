@@ -2458,6 +2458,105 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's entitlement lookup as it was (`larp_game::hooks::Entitlement`).
+static ENTITLEMENT_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the Ultimate Edition entitlement unlock is enabled (`LARP_ULTIMATE_EDITION`,
+/// on by default; disabled for trimmed case-insensitive `0`, `off`, `false`, or `no`).
+fn ultimate_edition_enabled(raw: Option<&str>) -> bool {
+    let Some(val) = raw else {
+        return true;
+    };
+    let trimmed = val.trim();
+    !(trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no"))
+}
+
+/// Returns `Some(1)` to grant the entitlement hash, or `None` to fall through to
+/// the title's original lookup for its two special-case hashes (`0x0b119f6d` and `0x96f02ee6`).
+fn entitlement_override(hash: u32) -> Option<u8> {
+    if hash == 0x0B11_9F6D || hash == 0x96F0_2EE6 {
+        None
+    } else {
+        Some(1)
+    }
+}
+
+/// Checks that `rva..rva + head.len()` lies inside `image_size` and its bytes in
+/// the mapped image at `base` match `head`.
+///
+/// # Safety
+/// `base..base + image_size` must be readable mapped memory.
+unsafe fn head_matches(base: usize, image_size: usize, rva: usize, head: &[u8]) -> bool {
+    let Some(end) = rva.checked_add(head.len()) else {
+        return false;
+    };
+    if end > image_size {
+        return false;
+    }
+    let Some(ptr) = base.checked_add(rva) else {
+        return false;
+    };
+    // SAFETY: bounds checked above against the caller's mapped image span.
+    unsafe { std::slice::from_raw_parts(ptr as *const u8, head.len()) == head }
+}
+
+extern "system" fn entitlement_check(hash: u32) -> u8 {
+    if let Some(result) = entitlement_override(hash) {
+        return result;
+    }
+    // SAFETY: `ENTITLEMENT_ORIG` is stored by `larp_loader::detour` before the detour
+    // jump is written and has signature `extern "system" fn(u32) -> u8`.
+    let original: extern "system" fn(u32) -> u8 =
+        unsafe { std::mem::transmute(ENTITLEMENT_ORIG.load(Ordering::Acquire)) };
+    original(hash)
+}
+
+/// Detours the title's entitlement lookup in the image at `base` so edition/DLC
+/// entitlement checks return `1` while preserving special-case hashes via the
+/// original trampoline. Enabled by default (`LARP_ULTIMATE_EDITION=0` disables).
+/// Call before the title runs.
+pub fn ultimate_edition(blake3_hex: &str, base: usize, image_size: usize) {
+    if !ultimate_edition_enabled(std::env::var("LARP_ULTIMATE_EDITION").ok().as_deref()) {
+        tracing::info!("hook: Ultimate Edition entitlement unlock disabled via LARP_ULTIMATE_EDITION");
+        return;
+    }
+    let Some(e) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.entitlement) else {
+        tracing::warn!("hook: none for this build (entitlement check): Ultimate Edition unlock skipped");
+        return;
+    };
+    // SAFETY: `base..base + image_size` is the mapped title image and no title thread runs yet.
+    if !unsafe { head_matches(base, image_size, e.func.rva, e.head) } {
+        tracing::warn!(
+            "hook: entitlement check at title+{:#x} bytes differ from expected build: Ultimate Edition unlock skipped",
+            e.func.rva
+        );
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash and verified 23-byte head),
+    // mapped at `base`, and no title code runs yet.
+    match unsafe {
+        larp_loader::detour(
+            base + e.func.rva,
+            e.func.entry,
+            e.func.rip_relative,
+            entitlement_check as *const () as usize,
+            &ENTITLEMENT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            "hook: entitlement check at title+{:#x} detoured (Ultimate Edition unlock enabled)",
+            e.func.rva
+        ),
+        Err(err) => tracing::warn!(
+            "hook: entitlement check at title+{:#x} not placed: {err}; Ultimate Edition unlock skipped",
+            e.func.rva
+        ),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
@@ -2845,7 +2944,7 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::map_upscaler_mode;
+    use super::{entitlement_override, head_matches, map_upscaler_mode, ultimate_edition_enabled};
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {
@@ -2864,6 +2963,53 @@ mod tests {
         for mode in [0, 1, 5, 8] {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
+        }
+    }
+
+    #[test]
+    fn ultimate_edition_env_parsing() {
+        assert!(ultimate_edition_enabled(None));
+        assert!(ultimate_edition_enabled(Some("")));
+        assert!(ultimate_edition_enabled(Some("1")));
+        assert!(ultimate_edition_enabled(Some("true")));
+        assert!(ultimate_edition_enabled(Some("anything")));
+        assert!(!ultimate_edition_enabled(Some("0")));
+        assert!(!ultimate_edition_enabled(Some(" 0 ")));
+        assert!(!ultimate_edition_enabled(Some("off")));
+        assert!(!ultimate_edition_enabled(Some("OFF")));
+        assert!(!ultimate_edition_enabled(Some("False")));
+        assert!(!ultimate_edition_enabled(Some(" no\t")));
+    }
+
+    #[test]
+    fn entitlement_override_preserves_special_hashes() {
+        assert_eq!(entitlement_override(0x0B11_9F6D), None);
+        assert_eq!(entitlement_override(0x96F0_2EE6), None);
+        assert_eq!(entitlement_override(0x0204_0A77), Some(1));
+        assert_eq!(entitlement_override(0x820F_C174), Some(1));
+        assert_eq!(entitlement_override(0), Some(1));
+        assert_eq!(entitlement_override(u32::MAX), Some(1));
+    }
+
+    #[test]
+    fn head_matches_checks_bounds_and_all_bytes() {
+        let expected: [u8; 23] = [
+            0x48, 0x83, 0xEC, 0x28, 0x81, 0xF9, 0x6D, 0x9F, 0x11, 0x0B, 0x74, 0x1C, 0x41, 0x89, 0xC8, 0x81, 0xF9, 0xE6,
+            0x2E, 0xF0, 0x96, 0x75, 0x15,
+        ];
+        let mut buf = [0u8; 32];
+        buf[4..27].copy_from_slice(&expected);
+        let base = buf.as_ptr() as usize;
+
+        // SAFETY: `buf` spans `base..base + buf.len()`.
+        unsafe {
+            assert!(head_matches(base, buf.len(), 4, &expected));
+            assert!(!head_matches(base, buf.len(), 10, &expected));
+            assert!(!head_matches(base, buf.len(), usize::MAX, &expected));
+
+            // First 10 bytes match, byte 22 differs -> must reject.
+            buf[26] ^= 0xFF;
+            assert!(!head_matches(base, buf.len(), 4, &expected));
         }
     }
 }

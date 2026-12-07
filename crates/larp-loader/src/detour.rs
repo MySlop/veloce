@@ -511,4 +511,67 @@ mod tests {
             assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
         }
     }
+
+    #[test]
+    fn detour_preserves_flags_across_cmp_je_trampoline() {
+        static ORIG: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn hook(hash: u32) -> u8 {
+            if hash != 0x0B11_9F6D && hash != 0x96F0_2EE6 {
+                return 1;
+            }
+            // SAFETY: `ORIG` holds the trampoline matching `extern "system" fn(u32) -> u8`.
+            let orig: extern "system" fn(u32) -> u8 =
+                unsafe { std::mem::transmute(ORIG.load(Ordering::Acquire)) };
+            orig(hash)
+        }
+
+        // Exact 10-byte prologue (`sub rsp, 28h; cmp ecx, 0x0b119f6d`) followed by `je`
+        // that depends on ZF surviving the trampoline's `jmp [rip+0]` back to +0x0a:
+        //   0x00: 48 83 ec 28           sub rsp, 0x28
+        //   0x04: 81 f9 6d 9f 11 0b     cmp ecx, 0x0b119f6d
+        //   0x0a: 74 0a                 je 0x16
+        //   0x0c: b8 02 00 00 00        mov eax, 2
+        //   0x11: 48 83 c4 28           add rsp, 0x28
+        //   0x15: c3                    ret
+        //   0x16: 31 c0                 xor eax, eax
+        //   0x18: 48 83 c4 28           add rsp, 0x28
+        //   0x1c: c3                    ret
+        let displaced = [0x48, 0x83, 0xEC, 0x28, 0x81, 0xF9, 0x6D, 0x9F, 0x11, 0x0B];
+        let mut page_bytes = [0u8; 29];
+        page_bytes[0..10].copy_from_slice(&displaced);
+        page_bytes[10..29].copy_from_slice(&[
+            0x74, 0x0A, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0x31, 0xC0,
+            0x48, 0x83, 0xC4, 0x28, 0xC3,
+        ]);
+
+        // SAFETY: allocate private executable page, verify baseline, detour, and free.
+        unsafe {
+            let mem = VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            );
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(page_bytes.as_ptr(), mem.cast::<u8>(), page_bytes.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(mem, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            FlushInstructionCache(GetCurrentProcess(), mem, page_bytes.len());
+
+            let func: extern "system" fn(u32) -> u8 = std::mem::transmute(mem);
+            assert_eq!(func(0x0B11_9F6D), 0);
+            assert_eq!(func(0x96F0_2EE6), 2);
+            assert_eq!(func(0x0204_0A77), 2);
+
+            ORIG.store(0, Ordering::Release);
+            detour(mem as usize, &displaced, &[], hook as *const () as usize, &ORIG)
+                .expect("detour must succeed on executable page");
+            assert_ne!(ORIG.load(Ordering::Acquire), 0);
+            assert_eq!(func(0x0204_0A77), 1);
+            assert_eq!(func(0x0B11_9F6D), 0);
+            assert_eq!(func(0x96F0_2EE6), 2);
+
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
 }
