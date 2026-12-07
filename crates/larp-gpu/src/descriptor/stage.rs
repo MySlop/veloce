@@ -2886,14 +2886,91 @@ mod tests {
         let dt_new_hit = t3.elapsed();
         assert_eq!(black_box(hits_old2), black_box(hits_new2));
 
+        // 3. In-bounds gap: each set's views fill every other 64 KiB block of its arena, and the
+        // change falls in an empty block of arena 3. That is inside set 3's [min, max) and
+        // outside all its views, so only its Bloom bits can reject it (the other sets reject it
+        // by min/max).
+        let gapped: Vec<(RangeFilter, Vec<(u64, u64, u32)>)> = (0..sets)
+            .map(|t| {
+                let base = 0x1_0000_0000u64 + (t as u64) * 0x1000_0000;
+                let f = RangeFilter::new();
+                let r: Vec<(u64, u64, u32)> = (0..per_set)
+                    .map(|i| {
+                        let a = base + (i as u64 / 256) * 0x2_0000 + (i as u64 % 256) * 256;
+                        f.record(a, a + 256);
+                        (a, a + 256, i as u32)
+                    })
+                    .collect();
+                assert!(!f.wide.load(Relaxed));
+                (f, r)
+            })
+            .collect();
+        // The 63 empty blocks between the 64 filled ones (the 64th lies past the last view).
+        let gaps: Vec<(u64, u64)> = (0..63u64)
+            .map(|g| {
+                let a = 0x1_3000_0000u64 + g * 0x2_0000 + 0x1_0000;
+                (a, a + 0x1_0000)
+            })
+            .collect();
+        let (lo, hi) = (gapped[3].1[0].0, gapped[3].1[per_set - 1].1);
+        assert!(
+            gaps.iter().all(|&(a, b)| lo < a && b < hi),
+            "gaps lie inside set 3's bounds"
+        );
+        let bloom_rejected = gaps
+            .iter()
+            .filter(|&&(a, b)| !gapped[3].0.may_meet(a, b))
+            .count();
+        let gap_iters = iters / 64;
+        let t4 = Instant::now();
+        let mut hits_old3 = 0usize;
+        for _ in 0..gap_iters {
+            for &(qa, qb) in &gaps {
+                for (_, ranges) in &gapped {
+                    for &(a, b, _) in ranges {
+                        if a < qb && qa < b {
+                            hits_old3 += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let dt_old_gap = t4.elapsed();
+        let t5 = Instant::now();
+        let mut hits_new3 = 0usize;
+        for _ in 0..gap_iters {
+            for &(qa, qb) in &gaps {
+                for (filter, ranges) in &gapped {
+                    if !filter.may_meet(qa, qb) {
+                        continue;
+                    }
+                    for &(a, b, _) in ranges {
+                        if a < qb && qa < b {
+                            hits_new3 += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let dt_new_gap = t5.elapsed();
+        assert_eq!(black_box(hits_old3), 0);
+        assert_eq!(black_box(hits_new3), 0);
+        let per_gap_query =
+            |d: std::time::Duration| d.as_secs_f64() * 1e6 / (gap_iters * gaps.len()) as f64;
+
         eprintln!(
-            "stage::changed (8 sets x 16k): disjoint {:.1} us -> {:.3} us ({:.0}x) | 1-set hit {:.1} us -> {:.1} us ({:.1}x)",
+            "stage::changed (8 sets x 16k): disjoint {:.1} us -> {:.3} us ({:.0}x) | 1-set hit {:.1} us -> {:.1} us ({:.1}x) | \
+             in-bounds gap: Bloom rejected {bloom_rejected}/{} gap blocks, {:.1} us -> {:.3} us ({:.0}x)",
             dt_old_disjoint.as_secs_f64() * 1e6 / iters as f64,
             dt_new_disjoint.as_secs_f64() * 1e6 / iters as f64,
             dt_old_disjoint.as_secs_f64() / dt_new_disjoint.as_secs_f64(),
             dt_old_hit.as_secs_f64() * 1e6 / iters as f64,
             dt_new_hit.as_secs_f64() * 1e6 / iters as f64,
             dt_old_hit.as_secs_f64() / dt_new_hit.as_secs_f64(),
+            gaps.len(),
+            per_gap_query(dt_old_gap),
+            per_gap_query(dt_new_gap),
+            dt_old_gap.as_secs_f64() / dt_new_gap.as_secs_f64(),
         );
     }
 }
