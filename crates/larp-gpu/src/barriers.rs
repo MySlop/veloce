@@ -1109,13 +1109,14 @@ pub(crate) struct Transition {
 /// barriers alone.
 pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
     thread_local! {
-        static RECORDS: std::cell::RefCell<Vec<TextureRecord>> = Default::default();
+        static SCRATCH: std::cell::RefCell<(Vec<TextureRecord>, crate::host::FastSet<usize>)> =
+            Default::default();
     }
     if transitions.is_empty() {
         return;
     }
-    RECORDS.with_borrow_mut(|records| {
-        for run in transition_runs(transitions) {
+    SCRATCH.with_borrow_mut(|(records, seen)| {
+        for run in transition_runs(transitions, seen) {
             records.clear();
             records.extend(run.iter().map(|t| TextureRecord {
                 sync: [SYNC_ALL, SYNC_ALL],
@@ -1139,20 +1140,23 @@ pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
 /// `transitions` cut, in order, into runs that each name a texture at most
 /// once and hold at most [`MOST_RECORDS`]: the entries of one `Barrier`
 /// call are not ordered among themselves, so a texture named again (A to B,
-/// then B to C) starts a new call, behind the one before.
-fn transition_runs(transitions: &[Transition]) -> impl Iterator<Item = &[Transition]> {
+/// then B to C) starts a new call, behind the one before. `seen` holds the
+/// textures of the run being cut, so each transition is looked at once.
+fn transition_runs<'a>(
+    transitions: &'a [Transition],
+    seen: &mut crate::host::FastSet<usize>,
+) -> impl Iterator<Item = &'a [Transition]> {
     let mut rest = transitions;
     std::iter::from_fn(move || {
         if rest.is_empty() {
             return None;
         }
-        let mut end = 1;
-        while end < rest.len()
-            && end < MOST_RECORDS as usize
-            && !rest[..end].iter().any(|t| t.resource == rest[end].resource)
-        {
-            end += 1;
-        }
+        seen.clear();
+        let end = rest
+            .iter()
+            .take(MOST_RECORDS as usize)
+            .take_while(|t| seen.insert(t.resource))
+            .count();
         let (run, tail) = rest.split_at(end);
         rest = tail;
         Some(run)
@@ -1695,22 +1699,31 @@ mod tests {
     #[test]
     fn transition_runs_batch_distinct_textures_into_one_call() {
         let all = [t(1), t(2), t(3)];
-        let runs: Vec<&[Transition]> = transition_runs(&all).collect();
+        let runs: Vec<&[Transition]> = transition_runs(&all, &mut Default::default()).collect();
         assert_eq!(runs, vec![&all[..]]);
     }
 
     #[test]
     fn transition_runs_cut_where_a_texture_is_named_again() {
         let all = [t(1), t(2), t(1), t(3), t(2), t(2)];
-        let runs: Vec<&[Transition]> = transition_runs(&all).collect();
+        let runs: Vec<&[Transition]> = transition_runs(&all, &mut Default::default()).collect();
         assert_eq!(runs, vec![&all[..2], &all[2..5], &all[5..]]);
-        assert!(transition_runs(&[]).next().is_none());
+        assert_eq!(transition_runs(&[], &mut Default::default()).count(), 0);
     }
 
     #[test]
     fn transition_runs_hold_at_most_most_records() {
         let all: Vec<Transition> = (0..MOST_RECORDS as usize + 5).map(t).collect();
-        let runs: Vec<usize> = transition_runs(&all).map(<[Transition]>::len).collect();
+        let runs: Vec<usize> = transition_runs(&all, &mut Default::default())
+            .map(<[Transition]>::len)
+            .collect();
         assert_eq!(runs, vec![MOST_RECORDS as usize, 5]);
+    }
+
+    #[test]
+    fn transition_runs_start_each_call_with_no_texture_seen() {
+        let mut seen = Default::default();
+        assert_eq!(transition_runs(&[t(1), t(2)], &mut seen).count(), 1);
+        assert_eq!(transition_runs(&[t(2), t(1)], &mut seen).count(), 1);
     }
 }
