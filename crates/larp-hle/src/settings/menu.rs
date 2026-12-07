@@ -494,6 +494,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             close(s);
         } else {
+            // Mutual exclusion with F4/Insert trainer overlay.
+            larp_gpu::trainer::set_menu(false);
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = None;
@@ -554,6 +556,16 @@ pub(super) fn close(s: &mut State) {
         Instant::now(),
     ));
     overlay::hide();
+}
+
+/// Closes the F10 settings menu if open (called when the F4/Insert trainer opens).
+pub fn close_if_open() {
+    let mut guard = super::state();
+    if let Some(s) = guard.as_mut()
+        && s.menu.open
+    {
+        close(s);
+    }
 }
 
 fn keep_cursor_in_view(s: &mut State) {

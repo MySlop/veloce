@@ -2183,6 +2183,8 @@ pub fn handle_window_message(
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
         && !menu_open
+        && !larp_gpu::trainer::overlay_active()
+        && !larp_gpu::trainer::feed::freecam_enabled()
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -2215,7 +2217,11 @@ pub fn handle_window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
-            if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
+            if menu_open
+                || REBIND_CAPTURING.load(Ordering::Relaxed)
+                || larp_gpu::trainer::overlay_active()
+                || larp_gpu::trainer::feed::freecam_enabled()
+            {
                 return false;
             }
             if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
@@ -2310,6 +2316,7 @@ pub fn handle_window_message(
                 }
             } else if !is_repeat
                 && !menu_open
+                && !larp_gpu::trainer::captured()
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
                 if wparam == 0x74 /* VK_F5 */ {
@@ -2342,7 +2349,10 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !CAPTURED.load(Ordering::Relaxed) {
+            if !CAPTURED.load(Ordering::Relaxed)
+                || larp_gpu::trainer::overlay_active()
+                || larp_gpu::trainer::feed::freecam_enabled()
+            {
                 return false;
             }
             let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();

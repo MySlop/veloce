@@ -25,6 +25,8 @@ mod console_insn;
 mod crash;
 mod detour;
 mod hooks;
+pub mod camera_hook;
+pub mod postfx;
 pub mod prepare;
 pub mod ps5_rumble;
 mod after;

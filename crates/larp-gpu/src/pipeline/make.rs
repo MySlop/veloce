@@ -645,7 +645,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            !pipeline_wait_multi_drop() && p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
@@ -657,7 +657,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
+                if p.made.get().is_none() && !pipeline_wait_multi_drop() {
                     // This pipeline has now lost a draw to the budget once;
                     // the next ask waits in full (below), so an unknown
                     // one-time draw can only be lost once, never forever.
@@ -725,6 +725,29 @@ fn quad_variant_waits() -> bool {
         let on = std::env::var("LARP_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
         if on {
             tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
+        }
+        on
+    })
+}
+
+fn parse_multi_drop(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+/// Opt-in multi-frame wait-budget softener (`LARP_PIPELINE_WAIT_MULTI_DROP=1`):
+/// keeps slow non-lasting graphics pipelines on the per-frame wait budget across
+/// frames instead of blocking indefinitely on the second draw.
+fn pipeline_wait_multi_drop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_multi_drop(std::env::var("LARP_PIPELINE_WAIT_MULTI_DROP").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pipelines: non-lasting graphics pipelines stay on the wait budget across frames (LARP_PIPELINE_WAIT_MULTI_DROP)"
+            );
         }
         on
     })

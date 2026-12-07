@@ -37,7 +37,35 @@ pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
+pub mod title_cheats;
 pub mod vehicle;
+
+/// True while either the F4/Insert trainer or F10 settings menu owns the mouse cursor.
+pub fn overlay_captures_mouse() -> bool {
+    title_cheats::overlay_captures_mouse()
+}
+
+/// Installs the in-game F4/Insert Cheat Menu / Trainer, Live FOV / Free-Cam,
+/// Vehicle Speedometer, and Live PostFX (Vignette / DoF) hooks before the title runs.
+///
+/// # Safety
+/// `base..base + size` is the mapped title image and no title thread is running yet.
+#[cfg(windows)]
+pub unsafe fn install_title_cheats(base: usize, size: usize) {
+    larp_gpu::trainer::on_open_close_settings(settings::close_if_open);
+    let (vig, dof) = larp_gpu::trainer::feed::set_postfx_callback(|v, d| {
+        larp_loader::postfx::set_vignette(v);
+        larp_loader::postfx::set_dof(d);
+    });
+    // SAFETY: caller guarantees mapped title image is idle.
+    unsafe {
+        larp_loader::postfx::apply_asked(base, size, vig, dof);
+        larp_loader::camera_hook::apply_asked(base, size, title_cheats::on_camera_viewport);
+        title_cheats::sync_camera_hook_state();
+        title_cheats::install_queue_hook(base, size);
+    }
+    title_cheats::start(base);
+}
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

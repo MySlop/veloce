@@ -267,6 +267,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // In-game F4/Insert Cheat Menu / Trainer, Live FOV / Free-Cam, Speedometer & Live PostFX.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::install_title_cheats(image.base(), image.info().size_of_image as usize) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

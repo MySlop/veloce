@@ -727,9 +727,8 @@ enum Room {
     Open,
     /// The queue is full: the command comes back for the slow path.
     Full(Command),
-    /// The queue was closed: the command is dropped (a status releases its
-    /// array, a read its file).
-    Closed,
+    /// The queue was closed: the command comes back so its resources can be released.
+    Closed(Command),
 }
 
 /// Pushes `command` if the queue has room, without the scheduler's lock: the
@@ -738,7 +737,7 @@ enum Room {
 fn try_enqueue(shared: &Unsubmitted, command: Command) -> Room {
     let mut commands = shared.lock();
     if shared.closed.load(Ordering::Acquire) {
-        return Room::Closed;
+        return Room::Closed(command);
     }
     // One slot stays free, as the console's count of empty slots says.
     if shared.in_flight.load(Ordering::Relaxed) + commands.len() + 1 >= shared.room() {
@@ -1286,6 +1285,7 @@ impl Lanes {
     /// Returns the queue's commands, to be dropped after the scheduler's
     /// lock is let go: dropping them takes the commands lock, which must
     /// never be taken here (the lock order on [`Unsubmitted`]).
+    #[cfg(test)]
     fn closed(&mut self, id: u64) -> Option<Arc<Unsubmitted>> {
         self.closed_collecting(id, &mut Vec::new())
     }
@@ -1293,7 +1293,7 @@ impl Lanes {
     fn closed_collecting(
         &mut self,
         id: u64,
-        dropped: &mut Vec<u64>,
+        dropped: &mut Vec<Destination>,
     ) -> Option<Arc<Unsubmitted>> {
         let lane = self.lanes.get_mut(&id)?;
         lane.closed = true;
@@ -1397,16 +1397,15 @@ fn close_lane(id: u64) {
     let commands = take_commands(&shared);
     {
         let mut ranges = ranges(&scheduler.destinations);
-        for command in &commands {
+        for command in commands {
             if let Command::Read(r, into) = command {
                 ranges.remove(r.address_destination());
                 if let Some(into) = into {
-                    dropped.push(*into);
+                    dropped.push(into);
                 }
             }
         }
     }
-    drop(commands);
     let mut lanes = scheduler.lock();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes.finished_waiters += 1;
@@ -1580,10 +1579,6 @@ fn queue(this: QueueRef, command: Command) {
     let id = queue.id;
     let shared = &queue.commands;
     let dest = command_destination(&command);
-    let into = match &command {
-        Command::Read(_, into) => *into,
-        _ => None,
-    };
     // The streaming pager must not hand this range out again before the read
     // lands, and it asks as soon as the title enqueues it: index it first
     // (under `destinations` alone, never `lanes`: the enqueue need not wait
@@ -1596,25 +1591,23 @@ fn queue(this: QueueRef, command: Command) {
     if let Some(dest) = dest {
         ranges(&scheduler.destinations).add(Some(dest));
     }
-    let enqueued = match try_enqueue(shared, command) {
-        Room::Open => true,
-        Room::Closed => false, // dropped (a status releases its array)
-        Room::Full(command) => wait_for_room(scheduler, id, shared, command).is_some(),
+    let unrun = match try_enqueue(shared, command) {
+        Room::Open => None,
+        Room::Closed(command) => Some(command), // dropped (a status releases its array)
+        Room::Full(command) => wait_for_room(scheduler, id, shared, command).err(),
     };
-    if !enqueued {
+    if let Some(command) = unrun {
         // Nothing will run it, so nothing will land: not in flight.
         if let Some(dest) = dest {
             ranges(&scheduler.destinations).remove(Some(dest));
         }
-        if let Some(into) = into {
-            larp_gpu::mips::landed(into, false);
-        }
+        drop_unrun(command);
     }
 }
 
 /// The slow path of [`queue`]: waits for the queue to have room, submitting
 /// itself when nothing but its own unsubmitted commands fill it (they are
-/// what could free one). `Some(())`: the command is enqueued; `None`: the
+/// what could free one). `Ok(())`: the command is enqueued; `Err(command)`: the
 /// queue closed.
 ///
 /// Neither lock is held while the other is taken (the lock order on
@@ -1625,12 +1618,12 @@ fn wait_for_room(
     id: u64,
     shared: &Unsubmitted,
     mut command: Command,
-) -> Option<()> {
+) -> Result<(), Command> {
     loop {
         let drain = {
             let mut lanes = scheduler.lock();
             let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-                return None; // closed: dropped (a status releases its array)
+                return Err(command); // closed: dropped (a status releases its array)
             };
             // Read without the commands lock: `queued` is the list's length
             // and `in_flight` its submitted entries.
@@ -1674,8 +1667,8 @@ fn wait_for_room(
         }
         // Room, as of the check above: the fast path first.
         match try_enqueue(shared, command) {
-            Room::Open => return Some(()),
-            Room::Closed => return None,
+            Room::Open => return Ok(()),
+            Room::Closed(command) => return Err(command),
             Room::Full(returned) => command = returned,
         }
     }

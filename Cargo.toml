@@ -44,6 +44,8 @@ opus-pure = "0.2.4"
 # The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
+# In-game cheat/trainer/speedometer overlay UI (MIT/Apache-2.0).
+egui = { version = "=0.33.3", default-features = false, features = ["default_fonts"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -68,9 +70,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Across crates: every title call enters `larp-hle` and crosses into
-# `larp-gpu`, and without this nothing is inlined over that line.
-lto = "thin"
+# Across crates with Fat LTO + CGU=1 for peak Zen 3 frame-time consistency.
+lto = "fat"
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),

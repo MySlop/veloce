@@ -205,7 +205,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mouse::mouse_captured() {
+    if !mouse::mouse_captured()
+        || crate::overlay_captures_mouse()
+        || larp_gpu::trainer::feed::freecam_enabled()
+    {
         clear_motion();
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;

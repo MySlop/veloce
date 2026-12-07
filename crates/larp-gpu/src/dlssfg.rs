@@ -1628,6 +1628,7 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        let mut trainer_res = None;
         let ran = self.run(host, CARD_SHOWN, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -1658,12 +1659,19 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
                 }
+                if crate::trainer::shown() {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                    trainer_res = crate::trainer::draw(host, list, &back, format, (size[0], size[1]));
+                }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         });
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
+        }
+        if let Some(res) = trainer_res {
+            self.retire(Box::new(res));
         }
         if ran {
             self.present();

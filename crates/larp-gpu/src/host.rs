@@ -1716,6 +1716,20 @@ fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Opt-in synchronous wait for the present submission to complete on the GPU
+/// before returning from `Host::present` (`LARP_PRESENT_WAIT=1`). Workaround
+/// for #433 (black flickering textures when CPU runs ahead of GPU).
+fn present_wait_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = std::env::var("LARP_PRESENT_WAIT").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("present wait: enabled via LARP_PRESENT_WAIT=1 (#433 workaround)");
+        }
+        on
+    })
+}
+
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
 /// finished, whose `Present` took `call`.
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
@@ -14932,6 +14946,8 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // Per-frame trainer/speedometer hotkey poll & title-thread hook fallback.
+        crate::trainer::frame();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
@@ -15017,6 +15033,9 @@ impl Host {
             // The layer's panel over the frame, if one shows.
             let overlay =
                 if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            // The F4/Insert cheat/trainer/speedometer egui overlay, if shown.
+            let trainer_res =
+                if crate::trainer::shown() { crate::trainer::draw(self, list, &back, format, (width, height)) } else { None };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -15043,6 +15062,11 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire(panel);
             }
+            if let Some(res) = trainer_res {
+                for r in res {
+                    retire(r);
+                }
+            }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
@@ -15058,6 +15082,9 @@ impl Host {
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
+                    if present_wait_enabled() {
+                        relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= flown);
+                    }
                 }
             }
             p.meter.frame(p.hwnd);

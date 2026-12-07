@@ -950,8 +950,13 @@ impl Hub {
         let keys = record_keys(keys);
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
-        // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        // the settings overlay, F4/Insert trainer, Free-Cam freeze, or pipeline prewarm owns input.
+        let freecam_locks_player = larp_gpu::trainer::feed::freecam_enabled()
+            && larp_gpu::trainer::feed::freecam_freeze_player();
+        let blocked = menu_input(&pads, &keys)
+            || larp_gpu::trainer::captured()
+            || freecam_locks_player
+            || larp_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);

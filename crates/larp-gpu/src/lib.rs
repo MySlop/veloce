@@ -95,6 +95,7 @@ pub mod list;
 mod loopreport;
 pub mod object;
 pub mod overlay;
+pub mod trainer;
 mod output_mode;
 pub mod pipeline;
 mod primitive;

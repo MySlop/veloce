@@ -303,6 +303,26 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // Route F4/Insert cheat/trainer overlay messages ahead of mouse capture & title.
+    let was_trainer_open = larp_gpu::trainer::overlay_active();
+    let trainer_handled = larp_gpu::trainer::input::message(hwnd as isize, message, wparam, lparam);
+    if !was_trainer_open && larp_gpu::trainer::overlay_active() {
+        super::gameinput::mouse::set_capture(hwnd, false);
+    }
+    if let Some(res) = trainer_handled {
+        return res;
+    }
+    // Hide the system cursor cleanly while Free-Cam owns mouse aim (menus closed).
+    if message == wm::WM_SETCURSOR
+        && (lparam as u32 & 0xFFFF) == wm::HTCLIENT
+        && !crate::settings::is_open()
+        && !larp_gpu::trainer::overlay_active()
+        && larp_gpu::trainer::feed::freecam_enabled()
+    {
+        // SAFETY: clearing cursor on the window thread inside WM_SETCURSOR.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
+    }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
         return 0;
     }

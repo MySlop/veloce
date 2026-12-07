@@ -1556,7 +1556,7 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
             if r.desc.dimension == BUFFER {
                 continue;
             }
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let Some((old_host, twin)) = made.as_ref() else {
                 continue;
             };
