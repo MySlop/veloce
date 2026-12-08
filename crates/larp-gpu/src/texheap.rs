@@ -58,6 +58,8 @@ unsafe extern "C" {
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         grow: i32,
+        away: u64,
+        more_than: u64,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -109,25 +111,44 @@ pub(crate) fn where_is(texture: &ID3D12Resource, fuller: bool) -> Option<Where> 
 
 thread_local! {
     /// Textures made on this thread now are placed in the heaps there are
-    /// or not at all ([`strict`]).
-    static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// or not at all, and only in a heap fuller than the one named
+    /// ([`strict`]): that heap and its bytes taken.
+    static STRICT: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    /// The last texture made under [`strict`] found no fuller heap: its
+    /// piece went back before a texture was made ([`not_fuller`]).
+    static NOT_FULLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` with the textures it makes placed in the heaps there are or not
 /// at all: a move of a texture into a fuller heap (`crate::mips` `compact`)
-/// must never make a heap.
-pub(crate) fn strict<R>(f: impl FnOnce() -> R) -> R {
+/// must never make a heap. `away` is the heap the texture leaves and the
+/// bytes taken in it ([`Where`]): a piece the allocator finds in that heap,
+/// or in one holding no more, goes back before a texture is made in it
+/// (the allocator walks its heaps in an order it sorts only a step at a
+/// time, so the emptier heap left is often the first with room), and
+/// [`not_fuller`] says so.
+pub(crate) fn strict<R>(away: (u64, u64), f: impl FnOnce() -> R) -> R {
     /// Back to normal placement however `f` ends (a panic too).
     struct Normal;
     impl Drop for Normal {
         fn drop(&mut self) {
-            STRICT.with(|s| s.set(false));
+            STRICT.with(|s| s.set(None));
         }
     }
-    STRICT.with(|s| s.set(true));
+    NOT_FULLER.with(|n| n.set(false));
+    STRICT.with(|s| s.set(Some(away)));
     let _normal = Normal;
     f()
 }
+
+/// Whether the last texture made under [`strict`] on this thread was not
+/// made because its piece would have been in no fuller heap.
+pub(crate) fn not_fuller() -> bool {
+    NOT_FULLER.with(std::cell::Cell::get)
+}
+
+/// What the shim answers for a move into no fuller heap (`E_ABORT`).
+const NOT_FULLER_HR: HRESULT = HRESULT(0x8000_4004_u32 as i32);
 
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (64 MB on >= 10 GB cards; 8 MB on smaller cards such as
@@ -210,7 +231,9 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow: i32 = if STRICT.with(std::cell::Cell::get) { 2 } else { crate::cardmem::may_grow(block_bytes()).into() };
+    let strict = STRICT.with(std::cell::Cell::get);
+    let grow: i32 = if strict.is_some() { 2 } else { crate::cardmem::may_grow(block_bytes()).into() };
+    let (away, more_than) = strict.unwrap_or((0, 0));
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -220,6 +243,8 @@ pub(crate) fn texture(
             desc,
             state.0,
             grow,
+            away,
+            more_than,
             &mut texture,
             &mut bytes,
             &mut how,
@@ -227,8 +252,9 @@ pub(crate) fn texture(
         )
     };
     if made.is_err() || texture.is_null() {
-        // A move finding no room is no error ([`strict`]).
+        // A move finding no room, or none fuller, is no error ([`strict`]).
         if grow == 2 {
+            NOT_FULLER.with(|n| n.set(made == NOT_FULLER_HR));
             return None;
         }
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -286,25 +312,39 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{STRICT, strict};
+    use super::{NOT_FULLER, STRICT, not_fuller, strict};
 
     #[test]
     fn strict_placement_holds_only_inside_and_only_on_its_thread() {
-        assert!(!STRICT.with(std::cell::Cell::get));
-        let inside = strict(|| {
+        assert_eq!(STRICT.with(std::cell::Cell::get), None);
+        let inside = strict((7, 9), || {
             // Another thread making textures now may still make a heap.
             let other = std::thread::spawn(|| STRICT.with(std::cell::Cell::get)).join().unwrap();
             (STRICT.with(std::cell::Cell::get), other)
         });
-        assert_eq!(inside, (true, false));
-        assert!(!STRICT.with(std::cell::Cell::get), "back to normal placement after");
+        assert_eq!(inside, (Some((7, 9)), None));
+        assert_eq!(STRICT.with(std::cell::Cell::get), None, "back to normal placement after");
         // A panic inside leaves it normal too.
-        assert!(std::panic::catch_unwind(|| strict(|| panic!("making failed"))).is_err());
-        assert!(!STRICT.with(std::cell::Cell::get), "back to normal placement after a panic");
+        assert!(std::panic::catch_unwind(|| strict((7, 9), || panic!("making failed"))).is_err());
+        assert_eq!(STRICT.with(std::cell::Cell::get), None, "back to normal placement after a panic");
+        // A new strict call starts with no "not fuller" left from the one before.
+        NOT_FULLER.with(|n| n.set(true));
+        strict((7, 9), || assert!(!not_fuller()));
     }
 
     unsafe extern "C" {
         fn larp_d3d12ma_test_count_fault() -> i32;
+        fn larp_d3d12ma_test_lands_fuller() -> i32;
+    }
+
+    /// Which heaps a move's piece may land in (`d3d12ma/shim.cpp`
+    /// `lands_fuller`): only another heap holding more than the one left.
+    #[test]
+    fn a_move_lands_only_in_a_fuller_other_heap() {
+        // SAFETY: a test function of the shim's with no arguments, no device.
+        // A bit a case: fuller other heap yes; the heap left, an emptier
+        // one and one with nothing counted no.
+        assert_eq!(unsafe { larp_d3d12ma_test_lands_fuller() }, 0b1111);
     }
 
     /// The shim's heap counts when their allocation fails (fault injected in

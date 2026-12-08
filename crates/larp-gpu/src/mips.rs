@@ -1813,8 +1813,10 @@ pub(crate) fn kept_bytes() -> u64 {
 
 /// Since the start: handles' textures moved into fuller heaps and their
 /// bytes; tries that found no room in a heap there is; moves given up as the
-/// heap found was no fuller: skipped before making (3) and made, then
-/// thrown away (4).
+/// heap found was no fuller: skipped before a texture was made (3: no fuller
+/// heap with its room, or the piece the allocator found was in no fuller
+/// heap and went back) and made, then thrown away (4, a heap's count that
+/// changed between the piece and the texture).
 static MOVES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`MOVES`], for the packer's line.
@@ -1931,7 +1933,13 @@ pub(crate) fn compact(most: u64) {
         let Some(new) = Hosted::for_handle(&shape) else { return Tried::Passed };
         // No room in a heap there is, for this one: the next may be of
         // another pool, or smaller.
-        let Some(texture) = strict(|| new.texture(crate::texevents::Maker::Drain).cloned()) else {
+        let Some(texture) = strict((from.heap, from.used), || new.texture(crate::texevents::Maker::Drain).cloned()) else {
+            // The piece found was in the heap it leaves or one no fuller:
+            // given back before a texture was made in it.
+            if crate::texheap::not_fuller() {
+                MOVES[3].fetch_add(1, Relaxed);
+                return Tried::Passed;
+            }
             MOVES[2].fetch_add(1, Relaxed);
             return Tried::NoRoom;
         };
