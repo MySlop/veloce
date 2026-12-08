@@ -69,7 +69,9 @@ static bool count(ID3D12Heap* heap, UINT64 len, int pool) noexcept {
 }
 
 // Takes a piece's bytes off its heap's count (`find` and `erase` of a found entry do not throw;
-// only the lock could, and then the count stays high: a heap seen fuller, never a fault).
+// only the lock could, and then the count stays high, and stays if the heap goes: a later heap at
+// the same address is then counted on top of it, past a heap's size. Such a count is never read as
+// room: `has_room`).
 static void uncount(ID3D12Heap* heap, UINT64 len) noexcept {
     try {
         std::lock_guard<std::mutex> g(USE_LOCK);
@@ -82,13 +84,29 @@ static void uncount(ID3D12Heap* heap, UINT64 len) noexcept {
     }
 }
 
+// A heap of `block` bytes with `used` counted has room for `len` more. A count past the heap's size
+// (a stale one, `uncount`) is no room: never `block - used` unchecked, which would wrap.
+static bool has_room(UINT64 block, UINT64 used, UINT64 len) noexcept {
+    return used <= block && block - used >= len;
+}
+
+// Another heap of `pool` than `self` holds more than `used` and has room for `len` (`has_room`).
+// Called with `USE_LOCK` held.
+static bool any_fuller(ID3D12Heap* self, int pool, UINT64 used, UINT64 len, UINT64 block) {
+    for (const auto& [other, use] : USE) {
+        if (other != self && use.pool == pool && use.used > used && has_room(block, use.used, len)) return true;
+    }
+    return false;
+}
+
 // A move's piece lands somewhere worth moving to: in a heap of `pool` (the pool it was asked of) other
 // than `away` (the heap the texture leaves), with `away` of that same pool too, that held more than
-// `more_than` bytes before it (`away`'s bytes). As `larp_d3d12ma_where` picks a move: a fuller heap of
+// `more_than` bytes before it (`away`'s bytes) and no more than a heap's size, `block` (a count past
+// it is a stale one, not a fuller heap). As `larp_d3d12ma_where` picks a move: a fuller heap of
 // the texture's own pool. (The 4 KiB pool's textures go on to the other pool when theirs has no room:
 // a move never does.) Read before the piece is counted. Only the lock can throw: then it is no (the
 // move is skipped, nothing else changes).
-static bool lands_fuller(ID3D12Heap* heap, int pool, UINT64 away, UINT64 more_than) noexcept {
+static bool lands_fuller(ID3D12Heap* heap, int pool, UINT64 away, UINT64 more_than, UINT64 block) noexcept {
     ID3D12Heap* const left = reinterpret_cast<ID3D12Heap*>(static_cast<std::uintptr_t>(away));
     if (heap == left) return false;
     try {
@@ -96,7 +114,8 @@ static bool lands_fuller(ID3D12Heap* heap, int pool, UINT64 away, UINT64 more_th
         auto from = USE.find(left);
         if (from == USE.end() || from->second.pool != pool) return false;
         auto it = USE.find(heap);
-        return it != USE.end() && it->second.pool == pool && it->second.used > more_than;
+        if (it == USE.end() || it->second.pool != pool) return false;
+        return it->second.used > more_than && it->second.used <= block;
     } catch (...) {
         return false;
     }
@@ -285,7 +304,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     // walks its heaps in an order only sorted a step at a time, so the emptier heap a texture leaves
     // is often the first with room.
     const int asked = on_small ? 2 : target;
-    if (grow == 2 && *how == 0 && !lands_fuller(piece->GetHeap(), asked, away, more_than)) {
+    if (grow == 2 && *how == 0 && !lands_fuller(piece->GetHeap(), asked, away, more_than, heaps->block)) {
         piece->Release();
         return NOT_FULLER;
     }
@@ -405,14 +424,7 @@ extern "C" int larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64*
         *size = heaps->block;
         *len = holder->len;
         pooled = 1;
-        for (const auto& [other, use] : USE) {
-            if (!fuller) break;
-            if (other != holder->heap && use.pool == holder->pool && use.used > *used &&
-                heaps->block - use.used >= holder->len) {
-                *fuller = 1;
-                break;
-            }
-        }
+        if (fuller && any_fuller(holder->heap, holder->pool, *used, holder->len, heaps->block)) *fuller = 1;
     } catch (...) {
         pooled = 0;
         if (fuller) *fuller = 0;
@@ -468,15 +480,16 @@ extern "C" int larp_d3d12ma_test_lands_fuller() noexcept {
     } catch (...) {
         return 0;
     }
-    const bool yes = lands_fuller(fuller, 0, away, 8 << 20);
-    const bool not_left = !lands_fuller(left, 0, away, 8 << 20);
-    const bool not_emptier = !lands_fuller(emptier, 0, away, 8 << 20);
-    const bool not_none = !lands_fuller(none, 0, away, 8 << 20);
+    const bool yes = lands_fuller(fuller, 0, away, 8 << 20, 64 << 20);
+    const bool not_left = !lands_fuller(left, 0, away, 8 << 20, 64 << 20);
+    const bool not_emptier = !lands_fuller(emptier, 0, away, 8 << 20, 64 << 20);
+    const bool not_none = !lands_fuller(none, 0, away, 8 << 20, 64 << 20);
     // The only fuller heap is of another pool: asked of the left heap's pool, the piece is in
     // `emptier`, and `other_pool` changes nothing; asked of the other pool, the texture's pool differs.
-    const bool not_other_pool = !lands_fuller(emptier, 0, away, 8 << 20) && !lands_fuller(other_pool, 2, away, 8 << 20);
+    const bool not_other_pool = !lands_fuller(emptier, 0, away, 8 << 20, 64 << 20) &&
+                                !lands_fuller(other_pool, 2, away, 8 << 20, 64 << 20);
     // A texture of the 4 KiB pool's heap whose piece is asked of the other pool (its own had no room).
-    const bool not_across = !lands_fuller(fuller, 0, reinterpret_cast<UINT64>(left_small), 8 << 20);
+    const bool not_across = !lands_fuller(fuller, 0, reinterpret_cast<UINT64>(left_small), 8 << 20, 64 << 20);
     uncount(left, 8 << 20);
     uncount(fuller, 40 << 20);
     uncount(emptier, 8 << 20);
@@ -484,6 +497,46 @@ extern "C" int larp_d3d12ma_test_lands_fuller() noexcept {
     uncount(left_small, 8 << 20);
     return (yes ? 1 : 0) | (not_left ? 2 : 0) | (not_emptier ? 4 : 0) | (not_none ? 8 : 0) |
            (not_other_pool ? 16 : 0) | (not_across ? 32 : 0);
+}
+
+// Tests only: a count past a heap's size is never room. A bit a case that held (31: all): `has_room`
+// does not wrap for a count past the size; it has room to the byte and not a byte more; a heap whose
+// count stayed after it went (a failed `uncount`), counted again at the same address past its size,
+// is no fuller heap for a texture to move to (`any_fuller`); a heap rightly counted beside it still
+// is; and a move's piece may land in that one only (`lands_fuller`).
+extern "C" int larp_d3d12ma_test_over_count() noexcept {
+    auto at = [](std::uintptr_t a) { return reinterpret_cast<ID3D12Heap*>(a); };
+    const UINT64 block = 64 << 20;
+    ID3D12Heap* const left = at(0x8000);
+    ID3D12Heap* const stale = at(0x9000);
+    ID3D12Heap* const good = at(0xa000);
+    const bool no_wrap = !has_room(block, block + 1, 1) && !has_room(block, UINT64_MAX, 1);
+    const bool exact = has_room(block, 60 << 20, 4 << 20) && !has_room(block, 60 << 20, (4 << 20) + 1);
+    try {
+        std::lock_guard<std::mutex> g(USE_LOCK);
+        USE[left] = Use{8 << 20, 0};
+        // What a failed `uncount` left of a heap that went.
+        USE[stale] = Use{40 << 20, 0};
+    } catch (...) {
+        return 0;
+    }
+    // A new heap at that address has a piece counted: 80 MB in a heap of 64.
+    if (!count(stale, 40 << 20, 0)) return 0;
+    bool not_fuller = false, with_good = false;
+    try {
+        std::lock_guard<std::mutex> g(USE_LOCK);
+        not_fuller = USE[stale].used > block && !any_fuller(left, 0, 8 << 20, 1 << 20, block);
+        USE[good] = Use{40 << 20, 0};
+        with_good = any_fuller(left, 0, 8 << 20, 1 << 20, block);
+    } catch (...) {
+        return 0;
+    }
+    const UINT64 away = reinterpret_cast<UINT64>(left);
+    const bool landed = !lands_fuller(stale, 0, away, 8 << 20, block) && lands_fuller(good, 0, away, 8 << 20, block);
+    uncount(left, 8 << 20);
+    uncount(stale, 80 << 20);
+    uncount(good, 40 << 20);
+    return (no_wrap ? 1 : 0) | (exact ? 2 : 0) | (not_fuller ? 4 : 0) | (with_good ? 8 : 0) | (landed ? 16 : 0);
 }
 
 // Tests only: the counts' failure path. A count made to fail as an allocation would must return

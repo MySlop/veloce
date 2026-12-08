@@ -336,6 +336,21 @@ mod tests {
         fn larp_d3d12ma_test_count_fault() -> i32;
         fn larp_d3d12ma_test_lands_fuller() -> i32;
         fn larp_d3d12ma_test_counted() -> i32;
+        fn larp_d3d12ma_test_over_count() -> i32;
+    }
+
+    /// A heap's count past its size (one that stayed after its heap went,
+    /// counted again for a later heap at the same address) is never read
+    /// as room, nor as a fuller heap to move to: `d3d12ma/shim.cpp`
+    /// `has_room`, which does not subtract unchecked.
+    #[test]
+    fn a_count_past_a_heaps_size_is_no_room_and_no_fuller_heap() {
+        let _one = counts();
+        // SAFETY: a test function of the shim's with no arguments, no device.
+        // A bit a case: no wrap past the size; room to the byte; the stale
+        // heap counted again is no fuller heap; a rightly counted one beside
+        // it is; a move's piece may land in that one only.
+        assert_eq!(unsafe { larp_d3d12ma_test_over_count() }, 0b1_1111);
     }
 
     /// The shim's heap counts are the process's: the tests that put heaps
