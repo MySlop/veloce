@@ -6,6 +6,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::OnceLock;
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
 use super::xgameruntime::{
@@ -141,18 +142,45 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// Whether durable add-on licences (e.g. edition/pre-order upgrades) are
+/// granted (`LARP_ULTIMATE_EDITION`, on by default; set to `0`, `off`,
+/// `false`, or `no` to leave durables unowned).
+fn grant_durables(raw: Option<&str>) -> bool {
+    let Some(val) = raw else {
+        return true;
+    };
+    let trimmed = val.trim();
+    !(trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no"))
+}
+
+fn grant_durables_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        grant_durables(std::env::var("LARP_ULTIMATE_EDITION").ok().as_deref())
+    })
+}
+
+/// Durable add-on licences: granted when `LARP_ULTIMATE_EDITION` is enabled
+/// (default on) for any non-empty store id, so titles that verify edition or
+/// pre-order upgrades via `XStoreAcquireLicenseForDurablesAsync` see them as
+/// owned offline.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    let store_id = text(store_id).unwrap_or_default();
+    let owned = !store_id.is_empty() && grant_durables_enabled();
+    if owned {
+        tracing::info!(store_id, "store: durable license granted (LARP_ULTIMATE_EDITION)");
+    } else {
+        tracing::debug!(store_id, "store: durable not owned");
+    }
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -410,3 +438,57 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_block() -> AsyncBlock {
+        AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }
+    }
+
+    #[test]
+    fn grant_durables_env_parsing() {
+        assert!(grant_durables(None));
+        assert!(grant_durables(Some("")));
+        assert!(grant_durables(Some("1")));
+        assert!(grant_durables(Some("true")));
+        assert!(grant_durables(Some("anything")));
+        assert!(!grant_durables(Some("0")));
+        assert!(!grant_durables(Some(" 0 ")));
+        assert!(!grant_durables(Some("off")));
+        assert!(!grant_durables(Some("OFF")));
+        assert!(!grant_durables(Some("False")));
+        assert!(!grant_durables(Some(" no\t")));
+    }
+
+    #[test]
+    fn durable_license_granted_for_non_empty_store_id() {
+        let this: This = &OBJECT;
+        let ctx = handle(&CONTEXT);
+
+        let mut b = empty_block();
+        assert_eq!(license_for_durables_async(this, ctx, c"9TESTDURABLE".as_ptr(), &mut b), S_OK);
+        let mut lic: Handle = std::ptr::null();
+        assert_eq!(license_result(this, &mut b, &mut lic), S_OK);
+        assert!(is_license_valid(this, lic));
+
+        // Empty or null store_id must remain invalid even when durable grants are enabled.
+        let mut b_empty = empty_block();
+        assert_eq!(license_for_durables_async(this, ctx, c"".as_ptr(), &mut b_empty), S_OK);
+        let mut lic_empty: Handle = std::ptr::null();
+        assert_eq!(license_result(this, &mut b_empty, &mut lic_empty), S_OK);
+        assert!(!is_license_valid(this, lic_empty));
+
+        let mut b_null = empty_block();
+        assert_eq!(license_for_durables_async(this, ctx, std::ptr::null(), &mut b_null), S_OK);
+        let mut lic_null: Handle = std::ptr::null();
+        assert_eq!(license_result(this, &mut b_null, &mut lic_null), S_OK);
+        assert!(!is_license_valid(this, lic_null));
+    }
+}
