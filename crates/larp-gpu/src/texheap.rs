@@ -335,6 +335,119 @@ mod tests {
     unsafe extern "C" {
         fn larp_d3d12ma_test_count_fault() -> i32;
         fn larp_d3d12ma_test_lands_fuller() -> i32;
+        fn larp_d3d12ma_test_counted() -> i32;
+    }
+
+    /// The shim's heap counts are the process's: the tests that put heaps
+    /// in them, or look at how many there are, run one at a time.
+    static COUNTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn counts() -> std::sync::MutexGuard<'static, ()> {
+        COUNTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Without the packer (`LARP_TEX_COMPACT` unset: `best_fit` 0) a
+    /// texture placed and let go leaves the heaps' counts empty all along:
+    /// nothing is counted, so nothing takes their lock. With it, the heap
+    /// is counted while the texture lives and not after. On the software
+    /// adapter (WARP), so it needs no graphics card; where no device can
+    /// be made on it, it says so and checks nothing.
+    #[test]
+    fn without_the_packer_a_placed_texture_is_not_counted() {
+        use super::{larp_d3d12ma_create, larp_d3d12ma_texture, larp_d3d12ma_where};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter};
+        use windows::Win32::Graphics::Dxgi::IDXGIFactory4;
+        use windows::core::Interface;
+
+        let _one = counts();
+        // SAFETY: plain DXGI and D3D12 calls with valid out pointers.
+        let made = unsafe {
+            (|| -> windows::core::Result<(IDXGIAdapter, ID3D12Device)> {
+                let adapter: IDXGIAdapter =
+                    CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?.EnumWarpAdapter()?;
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+                Ok((adapter, device.expect("a device")))
+            })()
+        };
+        let (adapter, device) = match made {
+            Ok(made) => made,
+            Err(e) => {
+                eprintln!("no device on the software adapter ({e}): not checked here");
+                return;
+            }
+        };
+        // 256 KiB of levels: over what is placed on 4 KiB, under a heap.
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        // SAFETY: a test function of the shim's with no arguments.
+        let counted = || unsafe { larp_d3d12ma_test_counted() };
+        assert_eq!(counted(), 0, "no heap is counted before");
+        for (best_fit, while_alive) in [(0, 0), (1, 1)] {
+            let mut heaps = std::ptr::null_mut();
+            // SAFETY: the device and the adapter are live; the allocator made
+            // holds them (it is not let go: a test's, with the process).
+            unsafe { larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), super::BLOCK, best_fit, &mut heaps) }
+                .ok()
+                .expect("an allocator");
+            let mut texture = std::ptr::null_mut();
+            let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+            // SAFETY: as `super::texture`'s call; a heap may be made (`grow` 1).
+            unsafe {
+                larp_d3d12ma_texture(
+                    heaps,
+                    device.as_raw(),
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                    1,
+                    0,
+                    0,
+                    &mut texture,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+            }
+            .ok()
+            .expect("a texture");
+            assert_eq!(how & 3, 0, "placed in a pool's heap (best_fit {best_fit})");
+            // SAFETY: a reference the call gave us.
+            let texture = unsafe { ID3D12Resource::from_raw(texture) };
+            assert_eq!(counted(), while_alive, "heaps counted while the texture lives (best_fit {best_fit})");
+            let (mut heap, mut used, mut size, mut len) = (0u64, 0u64, 0u64, 0u64);
+            // SAFETY: the allocator and the texture are live; the out pointers are ours.
+            let pooled = unsafe {
+                let no_pass = std::ptr::null_mut();
+                larp_d3d12ma_where(heaps, texture.as_raw(), &mut heap, &mut used, &mut size, &mut len, no_pass)
+            };
+            assert_eq!(pooled, while_alive, "the packer finds it only where it is counted (best_fit {best_fit})");
+            if best_fit == 1 {
+                assert_eq!((used, size), (bytes, super::BLOCK), "its heap holds its bytes alone");
+            }
+            drop(texture);
+            // (Up to 2 s: a host may destroy a texture a little after its last reference goes.)
+            let gone = (0..200).any(|_| {
+                let gone = counted() == 0;
+                if !gone {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                gone
+            });
+            assert!(gone, "no heap is counted after the texture went (best_fit {best_fit}): {}", counted());
+        }
     }
 
     /// Which heaps a move's piece may land in (`d3d12ma/shim.cpp`
@@ -342,6 +455,7 @@ mod tests {
     /// than the one left.
     #[test]
     fn a_move_lands_only_in_a_fuller_other_heap_of_its_pool() {
+        let _one = counts();
         // SAFETY: a test function of the shim's with no arguments, no device.
         // A bit a case: fuller other heap of the pool yes; the heap left,
         // an emptier one, one with nothing counted, a fuller heap of another
@@ -355,6 +469,7 @@ mod tests {
     /// counted, and the counts work again after.
     #[test]
     fn a_failing_heap_count_returns_cleanly_and_counts_nothing() {
+        let _one = counts();
         // SAFETY: a test function of the shim's with no arguments, no device.
         // A bit a step: failed, nothing counted, counts again, taken off.
         assert_eq!(unsafe { larp_d3d12ma_test_count_fault() }, 0b1111);

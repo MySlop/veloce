@@ -20,7 +20,8 @@
 // hundreds of megabytes free (a drive as a Series S: 12 heaps made so with 600 to 870 MB free).
 //
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
-// the texture, whoever held it last.
+// the texture, whoever held it last. (With the packer, `LARP_TEX_COMPACT=1`, a `Holder` of the piece
+// is, which also keeps its heap's count of bytes taken; without it nothing is counted.)
 //
 // No C++ exception may leave a function here: they are called from Rust, where one is undefined
 // behaviour. Each `extern "C"` function is `noexcept` (a throw that got past the handling below
@@ -40,7 +41,8 @@ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f
 
 // The bytes taken in each heap of the pools, so that the layer can move the textures
 // of nearly empty heaps into fuller ones and let those heaps go (`larp_gpu::mips` `compact`): a heap
-// goes back only empty, and on long drives 0.5-0.8 GB sat free in part-used heaps.
+// goes back only empty, and on long drives 0.5-0.8 GB sat free in part-used heaps. Kept only with
+// the packer (`Heaps::best_fit`): without it the map stays empty and its lock is never taken.
 struct Use {
     UINT64 used;
     int pool;
@@ -115,8 +117,8 @@ static int pool_of(UINT64 heap) noexcept {
 // made, and no other pool is tried.
 static const HRESULT NOT_FULLER = E_ABORT;
 
-// What a texture holds as its private data: its piece, and what the counts above need when the
-// piece goes back. Only ever this object is set under `PIECE`.
+// What a texture holds as its private data with the packer: its piece, and what the counts above
+// need when the piece goes back. (Without the packer the piece itself is set under `PIECE`.)
 struct Holder final : IUnknown {
     D3D12MA::Allocation* piece;
     ID3D12Heap* heap;
@@ -153,8 +155,10 @@ struct Heaps {
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
     UINT64 block;
-    // Pooled pieces placed best fit (`ALLOCATION_FLAG_STRATEGY_MIN_MEMORY`); only with the packer
-    // (`LARP_TEX_COMPACT=1`), otherwise D3D12MA's default strategy as before.
+    // With the packer (`LARP_TEX_COMPACT=1`) only: pooled pieces are placed best fit
+    // (`ALLOCATION_FLAG_STRATEGY_MIN_MEMORY`) and the bytes taken per heap are counted (`USE`, a
+    // `Holder` as each texture's private data). Without it, D3D12MA's default strategy, the piece
+    // itself as the texture's private data and no count, lock or holder: as before the packer.
     bool best_fit;
 };
 
@@ -194,9 +198,9 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         made.allocator->Release();
         return E_OUTOFMEMORY;
     }
-    // Room for the counts of a run's heaps up front, so that a count seldom allocates
-    // (`count` handles it failing all the same).
-    try {
+    // With the packer: room for the counts of a run's heaps up front, so that a count seldom
+    // allocates (`count` handles it failing all the same). Without it nothing is ever counted.
+    if (made.best_fit) try {
         std::lock_guard<std::mutex> g(USE_LOCK);
         USE.reserve(1024);
     } catch (...) {
@@ -290,6 +294,18 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         piece->Release();
         return hr;
     }
+    if (!heaps->best_fit) {
+        // Without the packer nothing reads the heaps' counts: the piece is the texture's private
+        // data, as before the packer (no holder, no count, no lock here or when the texture goes).
+        hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+        // The texture holds the piece now; where it does not, this gives the piece back.
+        piece->Release();
+        if (FAILED(hr)) {
+            (*texture)->Release();
+            *texture = nullptr;
+        }
+        return hr;
+    }
     Holder* holder = new (std::nothrow) Holder();
     if (!holder) {
         (*texture)->Release();
@@ -373,6 +389,8 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) noe
 extern "C" int larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64* heap, UINT64* used, UINT64* size,
                                   UINT64* len, int* fuller) noexcept {
     if (fuller) *fuller = 0;
+    // Without the packer a texture's private data is its piece, not a `Holder`, and nothing is counted.
+    if (!heaps->best_fit) return 0;
     IUnknown* data = nullptr;
     UINT bytes = sizeof(data);
     if (FAILED(texture->GetPrivateData(PIECE, &bytes, &data)) || !data) return 0;
@@ -413,6 +431,16 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         pool->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
+    }
+}
+
+// Tests only: how many heaps have bytes counted (-1: the lock threw).
+extern "C" int larp_d3d12ma_test_counted() noexcept {
+    try {
+        std::lock_guard<std::mutex> g(USE_LOCK);
+        return static_cast<int>(USE.size());
+    } catch (...) {
+        return -1;
     }
 }
 
