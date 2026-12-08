@@ -19,6 +19,8 @@
 //!   (preventing write-after-read into host-readable shadow memory while the
 //!   prefix is still executing on the GPU).
 
+use std::collections::{HashMap, HashSet};
+
 use crate::object::This;
 
 /// Number of target groups for a large submission (2 groups -> single cut at 50%
@@ -58,7 +60,7 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
     /// Non-carded `Shadow` pointers refreshed in this list (cannot be refreshed
     /// again in a later group while the earlier group is still reading them).
-    non_carded_refreshes: Vec<usize>,
+    non_carded_refreshes: HashSet<usize>,
 }
 
 fn summary(
@@ -102,8 +104,8 @@ fn summary(
                     let (pa, pb) = page_align(from, to);
                     let mine = std::sync::Arc::as_ptr(copy) as usize;
                     s.reads.push((mine, pa, pb, K_REFRESH));
-                    if !copy.carded() && !s.non_carded_refreshes.contains(&mine) {
-                        s.non_carded_refreshes.push(mine);
+                    if !copy.carded() {
+                        s.non_carded_refreshes.insert(mine);
                     }
                     if matches!(step, Step::Refresh(..))
                         && let Some((w, by)) = line
@@ -139,7 +141,7 @@ struct Prefix {
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
     read: Vec<(usize, usize)>,
-    non_carded_refreshes: Vec<usize>,
+    non_carded_refreshes: HashSet<usize>,
 }
 
 impl Prefix {
@@ -147,11 +149,7 @@ impl Prefix {
         super::join_ranges(&mut self.written, s.writes.iter().map(|&(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut self.by_copy, s.writes.iter().copied());
         super::join_ranges(&mut self.read, s.reads.iter().map(|&(_, a, b, _)| (a, b)));
-        for &copy in &s.non_carded_refreshes {
-            if !self.non_carded_refreshes.contains(&copy) {
-                self.non_carded_refreshes.push(copy);
-            }
-        }
+        self.non_carded_refreshes.extend(s.non_carded_refreshes.iter().copied());
     }
 }
 
@@ -177,22 +175,23 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
     // Page-aligned per-shadow refresh envelopes across the suffix, so a
     // disjoint suffix pair of refreshes of one shadow cannot re-upload the
     // bytes a prefix GPU write produced between them.
-    let mut envelopes: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut envelopes: HashMap<usize, (usize, usize, usize)> = HashMap::new();
     for s in rest {
         for &(copy, a, b, kind) in &s.reads {
             if kind != K_REFRESH || copy == 0 {
                 continue;
             }
-            if let Some(entry) = envelopes.iter_mut().find(|e| e.0 == copy) {
-                entry.1 = entry.1.min(a);
-                entry.2 = entry.2.max(b);
-                entry.3 += 1;
-            } else {
-                envelopes.push((copy, a, b, 1));
-            }
+            envelopes
+                .entry(copy)
+                .and_modify(|e| {
+                    e.0 = e.0.min(a);
+                    e.1 = e.1.max(b);
+                    e.2 += 1;
+                })
+                .or_insert((a, b, 1));
         }
     }
-    for &(copy, ea, eb, count) in &envelopes {
+    for (copy, (ea, eb, count)) in envelopes {
         if super::touches_other(&p.written, &p.by_copy, copy, ea, eb)
             || (count > 1 && super::touches(&p.written, ea, eb))
         {
@@ -319,8 +318,8 @@ mod tests {
         let mut sums4: Vec<Summary> = (0..4)
             .map(|_| Summary { weight: 32, ..Default::default() })
             .collect();
-        sums4[0].non_carded_refreshes.push(0xCCC);
-        sums4[3].non_carded_refreshes.push(0xCCC);
+        sums4[0].non_carded_refreshes.insert(0xCCC);
+        sums4[3].non_carded_refreshes.insert(0xCCC);
         assert_eq!(plan_bounds(&sums4), vec![0, 4]);
     }
 

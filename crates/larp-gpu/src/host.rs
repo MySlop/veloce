@@ -4279,29 +4279,45 @@ const SCATTER_MAX_BYTES: u64 = 4096;
 /// copies with `len <= SCATTER_MAX_BYTES` whose destination range does not
 /// overlap any large (`> SCATTER_MAX_BYTES`) copy in the same submission.
 fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
-    let mut overlapping: Vec<(u64, u64)> = ranges
-        .iter()
-        .enumerate()
-        .filter(|&(i, &(_, len))| {
-            len > SCATTER_MAX_BYTES
-                || ranges.iter().enumerate().any(|(j, &(_, other))| {
-                    i != j && other > 0 && len > 0 && {
-                        // Any other copy touching these bytes must run on the
-                        // same engine: `copy_runs` only resolves last-write-wins
-                        // within a single list, never across copy_queue and
-                        // scatter_queue.
-                        let a = ranges[i].0;
-                        let b = a.saturating_add(len);
-                        let c = ranges[j].0;
-                        let d = c.saturating_add(other);
-                        c < b && a < d
-                    }
-                })
-        })
-        .map(|(_, &(at, len))| (at, at.saturating_add(len)))
-        .collect();
+    let n = ranges.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut order: Vec<(u64, u64, usize)> = Vec::with_capacity(n);
+    let mut is_fallback = vec![false; n];
+    for (i, &(at, len)) in ranges.iter().enumerate() {
+        if len > SCATTER_MAX_BYTES {
+            is_fallback[i] = true;
+        }
+        if len > 0 {
+            order.push((at, at.saturating_add(len), i));
+        }
+    }
+    // Single O(N log N) sort + O(N) sweep marks every pair of overlapping
+    // non-empty copies (`c < b && a < d`) without an O(N^2) pairwise scan.
+    order.sort_unstable_by(|x, y| x.0.cmp(&y.0).then(x.1.cmp(&y.1)));
+    let mut max_end: u64 = 0;
+    let mut max_idx: Option<usize> = None;
+    for &(a, b, i) in &order {
+        if let Some(prev_i) = max_idx
+            && a < max_end
+        {
+            is_fallback[i] = true;
+            is_fallback[prev_i] = true;
+        }
+        if max_idx.is_none() || b > max_end {
+            max_end = b;
+            max_idx = Some(i);
+        }
+    }
+    let mut overlapping: Vec<(u64, u64)> = Vec::new();
+    for (i, &(at, len)) in ranges.iter().enumerate() {
+        if is_fallback[i] {
+            overlapping.push((at, at.saturating_add(len)));
+        }
+    }
     if overlapping.is_empty() {
-        return vec![true; ranges.len()];
+        return vec![true; n];
     }
     overlapping.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(overlapping.len());
@@ -4316,8 +4332,9 @@ fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
     }
     ranges
         .iter()
-        .map(|&(at, len)| {
-            if len > SCATTER_MAX_BYTES {
+        .enumerate()
+        .map(|(i, &(at, len))| {
+            if is_fallback[i] {
                 return false;
             }
             let end = at.saturating_add(len);
@@ -4388,6 +4405,72 @@ mod scatter_range_tests {
             (0x5000, 32),
         ];
         assert_eq!(partition_scatter_copies(&small), vec![false, false, true]);
+    }
+
+    #[test]
+    fn sweep_partition_matches_quadratic_reference() {
+        fn reference(ranges: &[(u64, u64)]) -> Vec<bool> {
+            let mut overlapping: Vec<(u64, u64)> = ranges
+                .iter()
+                .enumerate()
+                .filter(|&(i, &(_, len))| {
+                    len > SCATTER_MAX_BYTES
+                        || ranges.iter().enumerate().any(|(j, &(_, other))| {
+                            i != j
+                                && other > 0
+                                && len > 0
+                                && ranges[j].0 < ranges[i].0.saturating_add(len)
+                                && ranges[i].0 < ranges[j].0.saturating_add(other)
+                        })
+                })
+                .map(|(_, &(at, len))| (at, at.saturating_add(len)))
+                .collect();
+            if overlapping.is_empty() {
+                return vec![true; ranges.len()];
+            }
+            overlapping.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(overlapping.len());
+            for (a, b) in overlapping {
+                if let Some(last) = merged.last_mut()
+                    && a <= last.1
+                {
+                    last.1 = last.1.max(b);
+                } else {
+                    merged.push((a, b));
+                }
+            }
+            ranges
+                .iter()
+                .map(|&(at, len)| {
+                    if len > SCATTER_MAX_BYTES {
+                        return false;
+                    }
+                    let end = at.saturating_add(len);
+                    let idx = merged.partition_point(|&(_, b)| b <= at);
+                    !merged.get(idx).is_some_and(|&(a, _)| a < end)
+                })
+                .collect()
+        }
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        for case in 0..200 {
+            let n = (next() % 48) as usize;
+            let mut ranges = Vec::with_capacity(n);
+            for _ in 0..n {
+                let at = (next() % 2048) * 16;
+                let len = match next() % 8 {
+                    0 => 0,
+                    1 => SCATTER_MAX_BYTES + 4,
+                    _ => ((next() % 32) + 1) * 16,
+                };
+                ranges.push((at, len));
+            }
+            assert_eq!(partition_scatter_copies(&ranges), reference(&ranges), "case {case}");
+        }
     }
 
     #[test]
@@ -8268,7 +8351,7 @@ impl Host {
             // overlapping them on the copy_queue hardware DMA engine for 3D
             // overlap, while scattering only independent tiny copies (<= 4 KiB).
             let mut scatter_refs: Vec<CopyRef<'_>> = Vec::new();
-            if !heap_refs.is_empty() {
+            if heap_refs.len() >= 64 {
                 let ranges: Vec<(u64, u64)> = heap_refs.iter().map(|c| (c.at, c.len)).collect();
                 let mask = partition_scatter_copies(&ranges);
                 let scatter_n = mask.iter().filter(|&&m| m).count();
@@ -8284,6 +8367,8 @@ impl Host {
                 } else {
                     copies.extend(heap_refs);
                 }
+            } else {
+                copies.extend(heap_refs);
             }
             // Start copy_queue work (non-heap + large >4 KiB heap DMA) before
             // CPU scatter packing/recording so the hardware copy engine overlaps
