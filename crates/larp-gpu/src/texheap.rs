@@ -338,13 +338,16 @@ mod tests {
     }
 
     /// Which heaps a move's piece may land in (`d3d12ma/shim.cpp`
-    /// `lands_fuller`): only another heap holding more than the one left.
+    /// `lands_fuller`): only another heap of the same pool holding more
+    /// than the one left.
     #[test]
-    fn a_move_lands_only_in_a_fuller_other_heap() {
+    fn a_move_lands_only_in_a_fuller_other_heap_of_its_pool() {
         // SAFETY: a test function of the shim's with no arguments, no device.
-        // A bit a case: fuller other heap yes; the heap left, an emptier
-        // one and one with nothing counted no.
-        assert_eq!(unsafe { larp_d3d12ma_test_lands_fuller() }, 0b1111);
+        // A bit a case: fuller other heap of the pool yes; the heap left,
+        // an emptier one, one with nothing counted, a fuller heap of another
+        // pool (the only fuller one) and a piece in another pool than the
+        // heap left no.
+        assert_eq!(unsafe { larp_d3d12ma_test_lands_fuller() }, 0b11_1111);
     }
 
     /// The shim's heap counts when their allocation fails (fault injected in
