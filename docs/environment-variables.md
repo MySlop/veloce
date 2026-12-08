@@ -100,6 +100,11 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_OVERLAY_OFF_PRESENT` | `0`, `off` | on | The performance panel is made and drawn on its own thread, and the present shows the last finished picture (it can lag one 250 ms refresh). `0`/`off` makes and draws it on the present instead, which stalls a frame by up to ~15 ms at each refresh at 4K output. For A/B tests. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 
+### Audio
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_DSP_REVERB` | `0`, `1` | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams pass their dry input through with the DSP command's gain ramp; useful for comparing audio stutter, but changes the sound. |
+
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
 |---|---|---|---|
