@@ -330,6 +330,12 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // Raw HID / XInput gamepad input does not reset Windows's screensaver idle
+    // timer; suppress screensaver / monitor sleep while a host pad is active,
+    // while still letting it activate normally after going AFK.
+    if super::gameinput::should_suppress_syscommand(message, wparam, lparam) {
+        return 0;
+    }
     // Alt+Enter is the layer's (a console title has no such key): the
     // window the picture is shown in becomes a borderless one over its
     // monitor, or goes back.

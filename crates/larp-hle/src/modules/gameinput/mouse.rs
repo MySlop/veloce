@@ -2587,6 +2587,10 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    if super::should_suppress_syscommand(message, wparam, lparam) {
+        return true;
+    }
+
     reconcile_thread_cursor();
 
     let target = hwnd as usize;

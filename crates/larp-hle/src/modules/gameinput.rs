@@ -280,6 +280,239 @@ impl PadActivity {
 
 static ACTIVITY: PadActivity = PadActivity::new();
 
+fn observe_host_pad(slot: usize, pad: &PadState) {
+    let now = now();
+    ACTIVITY.observe(slot, pad, now);
+    keep_awake::observe(pad, now);
+}
+
+/// Returns `true` when a `WM_SYSCOMMAND` screensaver or display power-off
+/// message should be suppressed because a host gamepad was recently active.
+pub(crate) fn should_suppress_syscommand(message: u32, wparam: usize, lparam: isize) -> bool {
+    keep_awake::should_suppress_syscommand(message, wparam, lparam)
+}
+
+/// Keeps Windows's screensaver and display power-off timers from blanking the
+/// screen during active gamepad play (raw HID / XInput polling does not reset
+/// Win32's keyboard/mouse idle timer). Only reacts to genuine gamepad input
+/// (`PadState::pressed()`) and uses one-shot idle resets (never `ES_CONTINUOUS`),
+/// so the user's configured screensaver still activates after going AFK
+/// (preserving OLED burn-in protection). Opt out with `LARP_KEEP_AWAKE=0`.
+mod keep_awake {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::PadState;
+
+    /// Minimum interval between one-shot `SetThreadExecutionState` idle-timer resets.
+    const PULSE_INTERVAL_US: u64 = 30_000_000;
+    /// Fallback screensaver timeout when Windows's setting cannot be read.
+    const DEFAULT_TIMEOUT_SECS: u64 = 300;
+    const MIN_TIMEOUT_SECS: u64 = 60;
+    const MAX_TIMEOUT_SECS: u64 = 3600;
+
+    /// Standard Win32 `WM_SYSCOMMAND` command IDs (`<WinUser.h>`).
+    /// (`SC_SCREENSAVE` is omitted from `windows-sys` 0.61's `WindowsAndMessaging`.)
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_SCREENSAVE: usize = 0xF140;
+    const SC_MONITORPOWER: usize = 0xF170;
+
+    struct Tracker {
+        /// Microsecond timestamp (`>= 1`) of the last active host-pad reading, or `0` if never active.
+        last_active_us: AtomicU64,
+        /// Next timestamp (`now_us >= next_pulse_us`) when an idle-timer pulse may fire.
+        next_pulse_us: AtomicU64,
+    }
+
+    impl Tracker {
+        const fn new() -> Self {
+            Self {
+                last_active_us: AtomicU64::new(0),
+                next_pulse_us: AtomicU64::new(0),
+            }
+        }
+
+        /// Records an active gamepad reading at `now_us` and returns `true` when
+        /// the caller should issue a one-shot OS display-idle reset pulse.
+        fn note_active(&self, now_us: u64) -> bool {
+            self.last_active_us.store(now_us.max(1), Ordering::Relaxed);
+            let next = self.next_pulse_us.load(Ordering::Relaxed);
+            if now_us < next {
+                return false;
+            }
+            let target = now_us.saturating_add(PULSE_INTERVAL_US).max(1);
+            self.next_pulse_us
+                .compare_exchange(next, target, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        }
+
+        /// Whether a host gamepad was actively used within `window_us` of `now_us`.
+        fn recently_active(&self, now_us: u64, window_us: u64) -> bool {
+            let last = self.last_active_us.load(Ordering::Relaxed);
+            last != 0 && now_us.saturating_sub(last) < window_us
+        }
+    }
+
+    static TRACKER: Tracker = Tracker::new();
+
+    fn parse_enabled(value: Option<&str>) -> bool {
+        !matches!(
+            value.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    }
+
+    fn enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| parse_enabled(std::env::var("LARP_KEEP_AWAKE").ok().as_deref()))
+    }
+
+    /// Computes how long after the last gamepad input we suppress `SC_SCREENSAVE` /
+    /// `SC_MONITORPOWER`: matches the OS timeout minus one pulse interval so the
+    /// screensaver activates on the first idle expiry once the player goes AFK.
+    fn suppression_window_us(timeout_secs: u64) -> u64 {
+        let clamped = if timeout_secs > 0 {
+            timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS)
+        } else {
+            DEFAULT_TIMEOUT_SECS
+        };
+        clamped
+            .saturating_mul(1_000_000)
+            .saturating_sub(PULSE_INTERVAL_US)
+            .max(PULSE_INTERVAL_US)
+    }
+
+    #[cfg(windows)]
+    fn pulse_os_display_timer() {
+        use windows_sys::Win32::System::Power::{
+            ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        };
+        // SAFETY: one-shot display/system idle-timer reset (no `ES_CONTINUOUS`);
+        // leaves no persistent wake lock when the user goes AFK or the process exits.
+        unsafe {
+            let _ = SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn pulse_os_display_timer() {}
+
+    #[cfg(windows)]
+    fn screensaver_window_us() -> u64 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETSCREENSAVETIMEOUT, SystemParametersInfoW,
+        };
+        let mut secs: u32 = 0;
+        // SAFETY: `secs` receives a `UINT` timeout in seconds.
+        let ok = unsafe {
+            SystemParametersInfoW(SPI_GETSCREENSAVETIMEOUT, 0, (&raw mut secs).cast(), 0)
+        };
+        suppression_window_us(if ok != 0 { u64::from(secs) } else { 0 })
+    }
+
+    #[cfg(not(windows))]
+    fn screensaver_window_us() -> u64 {
+        suppression_window_us(0)
+    }
+
+    pub(super) fn observe(pad: &PadState, now_us: u64) {
+        if !pad.pressed() || !enabled() {
+            return;
+        }
+        if TRACKER.note_active(now_us) {
+            pulse_os_display_timer();
+        }
+    }
+
+    fn is_suppressible_syscommand(message: u32, wparam: usize, lparam: isize) -> bool {
+        if message != WM_SYSCOMMAND {
+            return false;
+        }
+        match wparam & 0xFFF0 {
+            SC_SCREENSAVE => true,
+            // `lparam`: 1 = low power, 2 = power off; -1 = power on (never suppress wake).
+            SC_MONITORPOWER => lparam == 1 || lparam == 2,
+            _ => false,
+        }
+    }
+
+    pub(super) fn should_suppress_syscommand(message: u32, wparam: usize, lparam: isize) -> bool {
+        if !is_suppressible_syscommand(message, wparam, lparam) || !enabled() {
+            return false;
+        }
+        TRACKER.recently_active(super::now(), screensaver_window_us())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn env_flag_defaults_on_and_respects_falsey_values() {
+            assert!(parse_enabled(None));
+            assert!(parse_enabled(Some("")));
+            assert!(parse_enabled(Some("1")));
+            assert!(parse_enabled(Some("true")));
+            assert!(!parse_enabled(Some("0")));
+            assert!(!parse_enabled(Some(" off ")));
+            assert!(!parse_enabled(Some("FALSE")));
+            assert!(!parse_enabled(Some("No")));
+        }
+
+        #[test]
+        fn suppression_window_tracks_os_timeout_and_clamps() {
+            assert_eq!(suppression_window_us(300), 270_000_000);
+            assert_eq!(suppression_window_us(0), 270_000_000);
+            assert_eq!(suppression_window_us(60), 30_000_000);
+            assert_eq!(suppression_window_us(10), 30_000_000);
+            assert_eq!(suppression_window_us(7200), 3_570_000_000);
+        }
+
+        #[test]
+        fn tracker_pulses_on_first_press_throttles_and_expires_when_afk() {
+            let tracker = Tracker::new();
+            let window = suppression_window_us(300);
+
+            // Never pressed yet: screensaver is NOT suppressed.
+            assert!(!tracker.recently_active(0, window));
+            assert!(!tracker.recently_active(1_000_000, window));
+
+            // First press even at t=0 triggers an immediate OS pulse and marks active.
+            assert!(tracker.note_active(0));
+            assert!(tracker.recently_active(0, window));
+            assert!(tracker.recently_active(10_000_000, window));
+
+            // Repeated presses inside the 30 s throttle window do not re-pulse.
+            assert!(!tracker.note_active(1));
+            assert!(!tracker.note_active(PULSE_INTERVAL_US - 1));
+
+            // At the 30 s boundary, the next pulse fires cleanly.
+            assert!(tracker.note_active(PULSE_INTERVAL_US));
+            assert!(!tracker.note_active(PULSE_INTERVAL_US + 1_000));
+
+            // Going AFK: stays active up to `window - 1`, then expires so OLED screensaver runs.
+            let last_press = PULSE_INTERVAL_US + 1_000;
+            assert!(tracker.recently_active(last_press + window - 1, window));
+            assert!(!tracker.recently_active(last_press + window, window));
+        }
+
+        #[test]
+        fn syscommand_matches_only_screensave_and_monitor_sleep() {
+            assert!(is_suppressible_syscommand(WM_SYSCOMMAND, SC_SCREENSAVE, 0));
+            assert!(is_suppressible_syscommand(WM_SYSCOMMAND, SC_SCREENSAVE | 0x000F, 0));
+
+            assert!(is_suppressible_syscommand(WM_SYSCOMMAND, SC_MONITORPOWER, 1));
+            assert!(is_suppressible_syscommand(WM_SYSCOMMAND, SC_MONITORPOWER, 2));
+            assert!(!is_suppressible_syscommand(WM_SYSCOMMAND, SC_MONITORPOWER, -1));
+            assert!(!is_suppressible_syscommand(WM_SYSCOMMAND, SC_MONITORPOWER, 0));
+
+            assert!(!is_suppressible_syscommand(WM_SYSCOMMAND, 0xF060, 0));
+            assert!(!is_suppressible_syscommand(WM_SYSCOMMAND, 0xF100, 0));
+            assert!(!is_suppressible_syscommand(0x0010, SC_SCREENSAVE, 0));
+        }
+    }
+}
+
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
@@ -350,7 +583,7 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        ACTIVITY.observe(slot, pad, now());
+        observe_host_pad(slot, pad);
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -1825,7 +2058,7 @@ mod host {
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
+                observe_host_pad(slot, &ps_pad);
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);
