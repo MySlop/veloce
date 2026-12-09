@@ -230,6 +230,7 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
+    crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -482,6 +483,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if !ready {
         not_used("neither DLSS, FSR nor DittoSR is there");
+        // #4191: frame generation goes by the layer's upscaler, and the menu
+        // still takes it; said here, with what an UPDATE package alone lacks.
+        println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
+        if let Some(hint) = std::env::current_exe().ok().as_deref().and_then(Path::parent).and_then(runtimes_hint) {
+            println!("dlss           {hint}");
+        }
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -532,6 +539,30 @@ fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
     }
     if patched > 0 {
         println!("dlss           {why}: patched {patched} title denoiser filter(s)");
+    }
+}
+
+/// What to say where neither the `fsr` nor the `dlss` folder is in
+/// `exe_dir` (larp.exe's): an UPDATE package extracted into a new folder
+/// has neither, and then no upscaler or frame generation of the layer's.
+fn runtimes_hint(exe_dir: &Path) -> Option<&'static str> {
+    (!exe_dir.join("fsr").is_dir() && !exe_dir.join("dlss").is_dir()).then_some(
+        "neither an fsr nor a dlss folder is beside larp.exe: the FULL package carries both, the UPDATE package neither (it goes over a FULL install)",
+    )
+}
+
+#[cfg(test)]
+mod runtimes_hint_tests {
+    /// #4191: the UPDATE package alone has no `fsr` folder.
+    #[test]
+    fn the_hint_is_given_only_where_both_folders_are_missing() {
+        let dir = std::env::temp_dir().join(format!("larp-runtimes-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::runtimes_hint(&dir).is_some());
+        std::fs::create_dir_all(dir.join("fsr")).unwrap();
+        assert!(super::runtimes_hint(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -658,14 +689,72 @@ impl LoaderLock {
             }
             *owner = (Some(me), owner.1 + 1);
         }
-        let result = f();
-        let mut owner = lock();
-        owner.1 -= 1;
-        if owner.1 == 0 {
-            owner.0 = None;
-            self.free.notify_one();
+        // Released on every path out of `hold`, including a panicking `f`:
+        // otherwise a panic inside a DLL load leaves the count at 1 and the
+        // owner at a dead thread, and every later `hold` waits forever.
+        struct Release<'a>(&'a LoaderLock);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                let mut owner = self.0.owner.lock().unwrap_or_else(|e| e.into_inner());
+                owner.1 -= 1;
+                if owner.1 == 0 {
+                    owner.0 = None;
+                    self.0.free.notify_one();
+                }
+            }
         }
-        result
+        let _release = Release(self);
+        f()
+    }
+}
+
+#[cfg(test)]
+mod loader_lock_tests {
+    use super::LoaderLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    /// A panicking closure inside `hold` must not leak the lock: later
+    /// `hold`s from other threads must still get in (pre-fix they hang,
+    /// because the owner stays `Some(dead thread)` and the count at 1).
+    #[test]
+    fn hold_releases_the_lock_when_the_closure_panics() {
+        let lock = Arc::new(LoaderLock::default());
+        let panicked = {
+            let lock = lock.clone();
+            // Keep the panic message out of the test log.
+            let hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let result = std::thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lock.hold(|| panic!("dll load failed"))))
+            })
+            .join()
+            .expect("the worker thread itself must not panic");
+            std::panic::set_hook(hook);
+            result
+        };
+        assert!(panicked.is_err(), "the panic must propagate out of hold");
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let lock = lock.clone();
+            let counter = counter.clone();
+            std::thread::spawn(move || {
+                lock.hold(|| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                });
+                let _ = tx.send(());
+            })
+        };
+        // Fail rather than hang if the lock leaked.
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "hold() deadlocked after a panicking load"
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        let _ = worker.join();
     }
 }
 
@@ -815,11 +904,8 @@ mod prompt_style_tests {
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
-/// does not give is taken from it. Also reads NVIDIA's shader heap for the
-/// menu. Run before anything reads them (the advisor, the mods, the title).
+/// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
-    #[cfg(windows)]
-    larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();

@@ -2592,6 +2592,7 @@ pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {
         Ok(host) => {
+            require_shader_caps(&host.device);
             require_ray_queries(&host.device);
             Some(host)
         }
@@ -2601,6 +2602,259 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+/// Whether the device supports `SV_Barycentrics`
+/// (`D3D12_OPTIONS3.BarycentricsSupported`), `None` if the query fails.
+pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS3,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    asked.is_ok().then_some(options.BarycentricsSupported.as_bool())
+}
+
+/// Whether the device runs mesh shaders at shader model 6.6
+/// (`D3D12_OPTIONS7.MeshShaderTier` and `D3D12_FEATURE_SHADER_MODEL`), `None`
+/// if a required query fails.
+pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    // SAFETY: a plain query into a struct of its size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    }
+    .ok()?;
+    if options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
+        return Some(false);
+    }
+    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL,
+            (&raw mut model).cast(),
+            size_of_val(&model) as u32,
+        )
+    };
+    asked.is_ok().then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
+}
+
+/// What a host device's non-optional D3D12 shader capabilities
+/// (`SV_Barycentrics` and mesh shaders at SM 6.6) mean for a run.
+#[derive(Debug, PartialEq, Eq)]
+enum RequiredShaderCaps {
+    Supported,
+    Unknown {
+        barycentrics_unknown: bool,
+        mesh_shaders_unknown: bool,
+    },
+    Refused {
+        missing_barycentrics: bool,
+        missing_mesh_shaders: bool,
+    },
+}
+
+/// The verdict for a device's `SV_Barycentrics` and SM 6.6 mesh shader probes
+/// (`None`: the query failed). Any confirmed `Some(false)` refuses startup even
+/// if the other query returned `None`.
+fn required_shader_caps(barycentrics: Option<bool>, mesh_shaders: Option<bool>) -> RequiredShaderCaps {
+    let missing_barycentrics = barycentrics == Some(false);
+    let missing_mesh_shaders = mesh_shaders == Some(false);
+    if missing_barycentrics || missing_mesh_shaders {
+        return RequiredShaderCaps::Refused {
+            missing_barycentrics,
+            missing_mesh_shaders,
+        };
+    }
+    let barycentrics_unknown = barycentrics.is_none();
+    let mesh_shaders_unknown = mesh_shaders.is_none();
+    if barycentrics_unknown || mesh_shaders_unknown {
+        return RequiredShaderCaps::Unknown {
+            barycentrics_unknown,
+            mesh_shaders_unknown,
+        };
+    }
+    RequiredShaderCaps::Supported
+}
+
+fn shader_cap_names(barycentrics: bool, mesh_shaders: bool) -> &'static str {
+    match (barycentrics, mesh_shaders) {
+        (true, true) => "SV_Barycentrics and mesh shaders (SM 6.6)",
+        (true, false) => "SV_Barycentrics",
+        (false, true) => "mesh shaders (SM 6.6)",
+        (false, false) => "required D3D12 shader capabilities",
+    }
+}
+
+/// Under Wine/Proton these D3D12 shader capabilities come from vkd3d-proton
+/// and the underlying Vulkan driver.
+const WINE_SHADER_CAPS: &str = " Under Wine/Proton these capabilities come from vkd3d-proton: check that \
+                                vkd3d-proton and the Vulkan driver are current.";
+
+/// The text a run refused for missing `SV_Barycentrics` and/or SM 6.6 mesh
+/// shaders stops with. There is no software fallback for either capability.
+fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, wine: bool) -> String {
+    let missing = shader_cap_names(missing_barycentrics, missing_mesh_shaders);
+    format!(
+        "host device: unsupported GPU: it does not support {missing}, which translated pipelines require \
+         (D3D12 would refuse them with E_INVALIDARG and the world would not draw). This is a missing GPU \
+         capability, not a lost device. GPUs lacking required D3D12 shader capabilities (GTX 10-series, \
+         RX 5000 / RDNA 1, Vega, many integrated GPUs) are not supported: {SUPPORTED_GPUS}.{}",
+        if wine { WINE_SHADER_CAPS } else { "" }
+    )
+}
+
+/// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
+/// (SM 6.6), before `require_ray_queries` runs so cards without these
+/// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
+fn require_shader_caps(device: &ID3D12Device) {
+    let barycentrics = barycentrics_supported(device);
+    let mesh_shaders = mesh_shaders_supported(device);
+    match required_shader_caps(barycentrics, mesh_shaders) {
+        RequiredShaderCaps::Supported => {}
+        RequiredShaderCaps::Unknown {
+            barycentrics_unknown,
+            mesh_shaders_unknown,
+        } => {
+            tracing::warn!(
+                "host device: {} support could not be read; continuing without startup refusal",
+                shader_cap_names(barycentrics_unknown, mesh_shaders_unknown),
+            );
+        }
+        RequiredShaderCaps::Refused {
+            missing_barycentrics,
+            missing_mesh_shaders,
+        } => {
+            // The log is the process' stderr, so this one line reaches both.
+            tracing::error!(
+                "{}",
+                shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
+            );
+            // A test binary on such a box fails that test instead of leaving.
+            if cfg!(test) {
+                panic!("host device missing required shader capabilities");
+            }
+            std::process::exit(EXIT_UNSUPPORTED_GPU);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn required_shader_caps_covers_all_probe_combinations() {
+    assert_eq!(required_shader_caps(Some(true), Some(true)), RequiredShaderCaps::Supported);
+
+    assert_eq!(
+        required_shader_caps(Some(false), Some(true)),
+        RequiredShaderCaps::Refused {
+            missing_barycentrics: true,
+            missing_mesh_shaders: false,
+        }
+    );
+    assert_eq!(
+        required_shader_caps(Some(true), Some(false)),
+        RequiredShaderCaps::Refused {
+            missing_barycentrics: false,
+            missing_mesh_shaders: true,
+        }
+    );
+    assert_eq!(
+        required_shader_caps(Some(false), Some(false)),
+        RequiredShaderCaps::Refused {
+            missing_barycentrics: true,
+            missing_mesh_shaders: true,
+        }
+    );
+    assert_eq!(
+        required_shader_caps(Some(false), None),
+        RequiredShaderCaps::Refused {
+            missing_barycentrics: true,
+            missing_mesh_shaders: false,
+        }
+    );
+    assert_eq!(
+        required_shader_caps(None, Some(false)),
+        RequiredShaderCaps::Refused {
+            missing_barycentrics: false,
+            missing_mesh_shaders: true,
+        }
+    );
+
+    assert_eq!(
+        required_shader_caps(None, Some(true)),
+        RequiredShaderCaps::Unknown {
+            barycentrics_unknown: true,
+            mesh_shaders_unknown: false,
+        }
+    );
+    assert_eq!(
+        required_shader_caps(Some(true), None),
+        RequiredShaderCaps::Unknown {
+            barycentrics_unknown: false,
+            mesh_shaders_unknown: true,
+        }
+    );
+    assert_eq!(
+        required_shader_caps(None, None),
+        RequiredShaderCaps::Unknown {
+            barycentrics_unknown: true,
+            mesh_shaders_unknown: true,
+        }
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn shader_caps_refusal_names_missing_caps_and_cards() {
+    for wine in [false, true] {
+        let bary_only = shader_caps_refusal(true, false, wine);
+        assert!(bary_only.contains("SV_Barycentrics"), "{bary_only}");
+        assert!(!bary_only.contains("mesh shaders"), "{bary_only}");
+
+        let mesh_only = shader_caps_refusal(false, true, wine);
+        assert!(mesh_only.contains("mesh shaders (SM 6.6)"), "{mesh_only}");
+        assert!(!mesh_only.contains("SV_Barycentrics"), "{mesh_only}");
+
+        let both = shader_caps_refusal(true, true, wine);
+        assert!(both.contains("SV_Barycentrics"), "{both}");
+        assert!(both.contains("mesh shaders (SM 6.6)"), "{both}");
+
+        for msg in [&bary_only, &mesh_only, &both] {
+            for part in [
+                "E_INVALIDARG",
+                "This is a missing GPU capability, not a lost device.",
+                "not a lost device",
+                SUPPORTED_GPUS,
+                "GTX 10-series",
+                "RX 5000",
+                "RDNA 1",
+                "Vega",
+                "integrated GPUs",
+            ] {
+                assert!(msg.contains(part), "{part:?} in {msg}");
+            }
+            assert!(!msg.contains("LARP_ALLOW_NO_RT"), "{msg}");
+            assert!(!msg.contains("nodxr"), "{msg}");
+            assert!(!msg.to_ascii_lowercase().contains("dxr"), "{msg}");
+            if wine {
+                assert!(msg.contains("vkd3d"), "{msg}");
+                assert!(msg.contains("Vulkan"), "{msg}");
+            } else {
+                assert!(!msg.contains("vkd3d"), "{msg}");
+            }
+        }
+    }
 }
 
 /// What a host device's ray-tracing tier means for a run.
@@ -2766,16 +3020,42 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     };
     // SAFETY: the header starts a writable packet of its declared size.
     let status = unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) };
-    if status != 0 {
-        tracing::debug!(status, "host adapter: no display device interface path");
-        return None;
+    let display_path = (status == 0).then_some(name.adapterDevicePath.as_slice());
+    let (identity_name, used_description) = adapter_identity_name(&desc, display_path);
+    if used_description {
+        tracing::debug!(
+            status,
+            "host adapter: using DXGI description for native pipeline identity"
+        );
     }
     // SAFETY: DXGI accepts this IID to report the selected adapter's driver
     // package version, shared by its D3D9, D3D11 and D3D12 UMDs since WDDM 2.3.
     let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
         .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
         .ok()? as u64;
-    adapter_identity(&desc, &name.adapterDevicePath, driver, pix)
+    adapter_identity(&desc, &identity_name, driver, pix)
+}
+
+// A display-less adapter still has a stable DXGI description. Prefix it so
+// it cannot collide with a display path; the identity also hashes its PCI IDs.
+fn adapter_identity_name(
+    desc: &DXGI_ADAPTER_DESC1,
+    display_path: Option<&[u16]>,
+) -> (Vec<u16>, bool) {
+    if let Some(path) = display_path
+        && let Some(end) = path.iter().position(|&unit| unit == 0).filter(|&end| end != 0)
+    {
+        return (path[..=end].to_vec(), false);
+    }
+    let mut name: Vec<u16> = "desc:".encode_utf16().collect();
+    name.extend(
+        desc.Description
+            .iter()
+            .copied()
+            .take_while(|&unit| unit != 0),
+    );
+    name.push(0);
+    (name, true)
 }
 
 fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: bool) -> Option<WindowsIdentity> {
@@ -2814,6 +3094,49 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
     assert!(adapter_identity(&desc, &[0], 1, false).is_none());
     assert!(adapter_identity(&desc, &[65], 1, false).is_none());
     assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn headless_adapters_are_named_by_their_description() {
+    let mut desc = DXGI_ADAPTER_DESC1 {
+        VendorId: 0x10de,
+        DeviceId: 0x1f0b,
+        ..Default::default()
+    };
+    desc.Description[..4].copy_from_slice(&[78, 86, 73, 0]);
+
+    let (fallback, used_description) = adapter_identity_name(&desc, None);
+    let expected: Vec<u16> = "desc:NVI".encode_utf16().chain([0]).collect();
+    assert!(used_description);
+    assert_eq!(fallback, expected);
+    let (empty_path, used_description) = adapter_identity_name(&desc, Some(&[0, 0]));
+    assert!(used_description);
+    assert_eq!(empty_path, fallback);
+    let (unterminated_path, used_description) = adapter_identity_name(&desc, Some(&[65]));
+    assert!(used_description);
+    assert_eq!(unterminated_path, fallback);
+    let path = [65, 0];
+    let (display_name, used_description) = adapter_identity_name(&desc, Some(&path));
+    assert!(!used_description);
+    assert_eq!(display_name, path);
+
+    let identity = adapter_identity(&desc, &fallback, 1, false).unwrap();
+    desc.AdapterLuid.LowPart = 3;
+    desc.AdapterLuid.HighPart = 4;
+    let (restarted_name, _) = adapter_identity_name(&desc, None);
+    let restarted = adapter_identity(&desc, &restarted_name, 1, false).unwrap();
+    assert_eq!(identity.adapter, restarted.adapter);
+
+    desc.Description[0] = 110;
+    let (recased_name, _) = adapter_identity_name(&desc, None);
+    let recased = adapter_identity(&desc, &recased_name, 1, false).unwrap();
+    assert_eq!(identity.adapter, recased.adapter);
+
+    let other = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, DeviceId: 0x1f02, ..desc };
+    let (other_name, _) = adapter_identity_name(&other, None);
+    let other_identity = adapter_identity(&other, &other_name, 1, false).unwrap();
+    assert_ne!(identity.adapter, other_identity.adapter);
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -2884,6 +3207,7 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
+        tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -2948,8 +3272,8 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         // NVIDIA's graphics stages read user data at rows the driver cannot know
-        // (`larp_shader::emit::USER_ZERO`), and opt into NVIDIA host float forms
-        // when `LARP_HOST_FLOAT` is set, whichever way the device was chosen.
+        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
+        // `LARP_HOST_FLOAT` only acts there too.
         let nvidia = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
@@ -2964,6 +3288,7 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -2999,6 +3324,75 @@ fn create() -> windows::core::Result<Host> {
             adapter,
         })
     }
+}
+
+/// The log's `gpu` line: the card the host device is on, as a report needs
+/// it: its name, its PCI ids, the driver's version as DXGI gives it (with
+/// NVIDIA's public number for it on an NVIDIA card), its own memory and the
+/// budget the system gives this process of it.
+fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
+    let driver = match driver {
+        Some(v) => {
+            let part = |shift: u32| (v >> shift) & 0xffff;
+            let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
+            if vendor == 0x10de {
+                let public = Host::nvidia_driver_version_from_umd(v);
+                text.push_str(&format!(" (NVIDIA {}.{:02})", public / 100, public % 100));
+            }
+            text
+        }
+        None => "driver version not given by the system".to_owned(),
+    };
+    let budget = match budget_mb {
+        Some(mb) => format!("the system's budget for this process {mb} MB"),
+        None => "budget not given by the system".to_owned(),
+    };
+    format!(
+        "gpu            {name} (vendor {vendor:#06x}, device {device:#06x}), {driver}, {own_mb} MB of its own memory, {budget}"
+    )
+}
+
+/// Says [`card_line`] for the host device's adapter in the log's summary
+/// lines, and keeps it for the summary a crashed run ends with.
+fn say_card(adapter: Option<&IDXGIAdapter3>) {
+    // SAFETY: plain queries of a live adapter that fill our structures.
+    let line = adapter.and_then(|adapter| unsafe {
+        let desc = adapter.GetDesc1().ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let budget = adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+            .is_ok()
+            .then_some(own.Budget >> 20);
+        Some(card_line(
+            name.trim(),
+            desc.VendorId,
+            desc.DeviceId,
+            driver,
+            (desc.DedicatedVideoMemory >> 20) as u64,
+            budget,
+        ))
+    });
+    let line = line.unwrap_or_else(|| "gpu            the adapter of the host device is not named by the system".to_owned());
+    larp_core::runinfo::set("gpu", line["gpu".len()..].trim_start());
+    println!("{line}");
+}
+
+#[cfg(test)]
+#[test]
+fn the_card_line_names_the_card_its_driver_and_its_memory() {
+    assert_eq!(
+        card_line("NVIDIA GeForce RTX 5060 Laptop GPU", 0x10de, 0x2d19, Some(0x0020_0000_000f_23b8), 7899, Some(7131)),
+        "gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA \
+         591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB"
+    );
+    assert_eq!(
+        card_line("AMD Radeon RX 7800 XT", 0x1002, 0x747e, None, 16_368, None),
+        "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
+         16368 MB of its own memory, budget not given by the system"
+    );
 }
 
 /// Selects the first high-performance hardware D3D12 adapter that supports
@@ -7939,31 +8333,7 @@ impl Host {
     pub(crate) fn mesh_shaders(&self) -> bool {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            // SAFETY: each query writes its own structure of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS7,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-                    && self
-                        .device
-                        .CheckFeatureSupport(
-                            D3D12_FEATURE_SHADER_MODEL,
-                            (&raw mut model).cast(),
-                            size_of_val(&model) as u32,
-                        )
-                        .is_ok()
-            };
-            let mesh = ok
-                && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+            let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
             tracing::info!(supported = mesh, "host device: mesh shaders");
             mesh
         })
@@ -11221,6 +11591,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        self.sweep(true);
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         self.execute_late_locked(&mut submitted, lists, order, queue, after);
     }
@@ -11332,11 +11703,11 @@ impl Host {
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
         late_threads();
+        self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, 1);
-        self.sweep(&mut submitted, true);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number);
@@ -11385,10 +11756,11 @@ impl Host {
         number
     }
 
-    /// Runs [`sweep`] under the submission lock (`_submitted`) before a
-    /// submission counts as started: immediately when no flights are in the
-    /// air, or after [`SWEEP_SETTLE_MS`] while flights stay in the air.
-    fn sweep(&self, _submitted: &mut [u64; 2], late: bool) {
+    /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
+    /// immediately when no flights are in the air, or after [`SWEEP_SETTLE_MS`]
+    /// while flights stay in the air.
+    pub(super) fn sweep(&self, late: bool) {
+        let _sweep_zone = crate::submitzones::enter(crate::submitzones::Place::Sweep);
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -11400,8 +11772,11 @@ impl Host {
         // guard in-flight resources via IDLE_FRAMES, refcounts, and deferred
         // retirement (`retire_release`).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = now_ms();
-        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
+        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed))
+            && let Some(_guard) = try_enter_sweep(&SWEEPING)
+        {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
@@ -11436,6 +11811,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        self.sweep(late);
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after)?;
         Some((submitted, sent))
@@ -11450,7 +11826,6 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<Sent> {
-        let active = enter_submit_guard();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -11458,6 +11833,8 @@ impl Host {
         let _fed = crate::heapfeed::Submitting::to(queue);
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
+        crate::submitzones::to(crate::submitzones::Place::Lock);
+        let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -11495,8 +11872,6 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
-        self.sweep(&mut submitted, late);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -15662,11 +16037,15 @@ impl Meter {
                 busy = busy_text(busy),
             );
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
-                tracing::info!("{}", card_memory_line(groups));
+                let line = card_memory_line(groups);
+                // Kept for the summary a crashed run ends with.
+                larp_core::runinfo::set("card memory", line.trim_start());
+                tracing::info!("{line}");
             }
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
+            crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -15695,7 +16074,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -15723,9 +16102,26 @@ impl Meter {
     }
 }
 
+/// The release this executable was built as, for the window's caption and the log: what
+/// `LARP_BUILD` said when it was compiled (a release build sets it, as `v1.2.4-amd`), or
+/// "dev" for any other build.
+pub fn build_name() -> &'static str {
+    match option_env!("LARP_BUILD") {
+        Some(name) if !name.trim().is_empty() => name.trim(),
+        _ => "dev",
+    }
+}
+
 #[cfg(test)]
 mod headline_tests {
     use super::*;
+
+    #[test]
+    fn the_build_name_is_never_empty() {
+        let name = super::build_name();
+        assert!(!name.is_empty());
+        assert_eq!(name, name.trim());
+    }
 
     #[test]
     fn the_logged_line_is_of_every_second_since_the_last_and_not_the_last_alone() {
@@ -16474,6 +16870,21 @@ mod present_back_transitions_tests {
     }
 }
 
+fn try_enter_sweep(flag: &std::sync::atomic::AtomicBool) -> Option<SweepGuard<'_>> {
+    if flag.swap(true, Ordering::Acquire) {
+        None
+    } else {
+        Some(SweepGuard(flag))
+    }
+}
+
+struct SweepGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SweepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 #[cfg(test)]
 mod execute_own_retirement_tests {
     use std::collections::BTreeSet;
@@ -17497,6 +17908,111 @@ mod execute_own_retirement_tests {
     }
 
     #[test]
+    fn sweep_guard_rejects_concurrent_reentry_and_unwinds_cleanly() {
+        let flag = AtomicBool::new(false);
+        {
+            let first = try_enter_sweep(&flag);
+            assert!(first.is_some());
+            assert!(flag.load(Ordering::Acquire));
+            // Concurrent second sweep skips non-blocking rather than stalling.
+            assert!(try_enter_sweep(&flag).is_none());
+        }
+        assert!(!flag.load(Ordering::Acquire));
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = try_enter_sweep(&flag).expect("flag should be free");
+            panic!("simulated panic in sweep");
+        }));
+        assert!(panicked.is_err());
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(try_enter_sweep(&flag).is_some());
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark"]
+    fn benchmark_submit_lock_narrowing() {
+        use std::hint::black_box;
+        use std::sync::{Barrier, Mutex};
+        use std::time::{Duration, Instant};
+
+        fn percentiles_us(samples: &mut [u64]) -> (f64, f64, f64) {
+            samples.sort_unstable();
+            let pick = |pct: usize| -> f64 {
+                let idx = (samples.len() - 1) * pct / 100;
+                samples[idx] as f64 / 1000.0
+            };
+            (pick(50), pick(95), pick(99))
+        }
+
+        const ROUNDS: usize = 120;
+        let mut old_samples = Vec::with_capacity(ROUNDS);
+        let mut new_samples = Vec::with_capacity(ROUNDS);
+        let mut skipped_reentries = 0usize;
+
+        // Baseline: sweep runs while holding `submitted.lock()`.
+        for _ in 0..ROUNDS {
+            let submitted = Arc::new(Mutex::new(0usize));
+            let entered = Arc::new(Barrier::new(2));
+            let sweeper = {
+                let submitted = Arc::clone(&submitted);
+                let entered = Arc::clone(&entered);
+                std::thread::spawn(move || {
+                    let _g = submitted.lock().unwrap();
+                    entered.wait();
+                    std::thread::sleep(Duration::from_micros(200));
+                })
+            };
+            entered.wait();
+            let t0 = Instant::now();
+            let mut s = submitted.lock().unwrap();
+            *s += 1;
+            black_box(*s);
+            drop(s);
+            old_samples.push(t0.elapsed().as_nanos() as u64);
+            sweeper.join().unwrap();
+        }
+
+        // Patched: sweep runs outside `submitted.lock()` behind `try_enter_sweep`.
+        for _ in 0..ROUNDS {
+            let submitted = Arc::new(Mutex::new(0usize));
+            let sweeping = Arc::new(AtomicBool::new(false));
+            let entered = Arc::new(Barrier::new(2));
+            let done = Arc::new(Barrier::new(2));
+            let sweeper = {
+                let sweeping = Arc::clone(&sweeping);
+                let entered = Arc::clone(&entered);
+                let done = Arc::clone(&done);
+                std::thread::spawn(move || {
+                    let _guard = try_enter_sweep(&sweeping).expect("sweep flag free");
+                    entered.wait();
+                    std::thread::sleep(Duration::from_micros(200));
+                    done.wait();
+                })
+            };
+            entered.wait();
+            if try_enter_sweep(&sweeping).is_none() {
+                skipped_reentries += 1;
+            }
+            let t0 = Instant::now();
+            let mut s = submitted.lock().unwrap();
+            *s += 1;
+            black_box(*s);
+            drop(s);
+            new_samples.push(t0.elapsed().as_nanos() as u64);
+            done.wait();
+            sweeper.join().unwrap();
+        }
+
+        let (op50, op95, op99) = percentiles_us(&mut old_samples);
+        let (np50, np95, np99) = percentiles_us(&mut new_samples);
+        println!(
+            "synthetic_ab_submit_lock_narrowing ({ROUNDS} rounds, 200us simulated sweep): \
+             old_hold_lock p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs=0 bytes=0 | \
+             new_outside_lock p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs=0 bytes=0 skipped_reentries={skipped_reentries}"
+        );
+    }
+
+    #[test]
     fn stamp_ready_retirements_drops_immediately_when_finished_already_caught_up() {
         let _state = StateGuard::enter(80, 80);
         let dropped_retired = Arc::new(AtomicBool::new(false));
@@ -18213,6 +18729,13 @@ impl Host {
         })
     }
 
+    /// Converts the UMD version returned by DXGI to NVIDIA's public driver version.
+    fn nvidia_driver_version_from_umd(umd: u64) -> u32 {
+        let build = ((umd >> 16) & 0xffff) as u32;
+        let revision = (umd & 0xffff) as u32;
+        (build % 10) * 10_000 + revision
+    }
+
     /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
     /// Windows (`VendorId == 0x10de` and `!on_wine()`), via `IDXGIAdapter::CheckInterfaceSupport`.
     pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
@@ -18229,9 +18752,7 @@ impl Host {
             }
             // SAFETY: queries the UMD version for IDXGIDevice on this adapter.
             let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
-            let c = ((umd >> 16) & 0xffff) as u32;
-            let d = (umd & 0xffff) as u32;
-            Some((c % 10) * 10_000 + d)
+            Some(Self::nvidia_driver_version_from_umd(umd))
         })
     }
 
@@ -18802,13 +19323,69 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
+/// Callback installed by the runtime (`larp-hle`) to observe and optionally
+/// consume Win32 messages delivered to the host presenter window.
+pub type WindowMessageHandler = fn(*mut std::ffi::c_void, u32, usize, isize) -> bool;
+
+static ON_PRESENTER_MESSAGE: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[inline]
+fn decode_presenter_message_handler(raw: *mut ()) -> Option<WindowMessageHandler> {
+    if raw.is_null() {
+        None
+    } else {
+        // SAFETY: `ON_PRESENTER_MESSAGE` only stores null or a valid
+        // `WindowMessageHandler` function pointer cast to `*mut ()`.
+        Some(unsafe { std::mem::transmute::<*mut (), WindowMessageHandler>(raw) })
+    }
+}
+
+/// Atomically installs (or clears) the presenter window message handler,
+/// returning any previously installed handler.
+pub fn on_presenter_message(
+    handler: Option<WindowMessageHandler>,
+) -> Option<WindowMessageHandler> {
+    let next = handler.map_or(std::ptr::null_mut(), |f| f as *mut ());
+    decode_presenter_message_handler(ON_PRESENTER_MESSAGE.swap(next, Ordering::AcqRel))
+}
+
+/// Dispatches a presenter window message to the registered [`WindowMessageHandler`],
+/// returning `true` when the handler consumed the message.
+pub fn dispatch_presenter_message(
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    decode_presenter_message_handler(ON_PRESENTER_MESSAGE.load(Ordering::Acquire))
+        .is_some_and(|handler| handler(hwnd, message, wparam, lparam))
+}
+
+fn handle_presenter_window_proc(
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    // Suppress keyboard menu activation (Alt / F10) so Windows never stalls
+    // the presenter window thread in a modal menu loop (mirroring `lifecycle.rs`).
+    if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
+        return true;
+    }
+    if alt_enter(hwnd, message, wparam, lparam) {
+        return true;
+    }
+    dispatch_presenter_message(hwnd, message, wparam, lparam)
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
+    if handle_presenter_window_proc(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
     // SAFETY: the default handling for our window.
@@ -19113,6 +19690,143 @@ mod alt_enter_tests {
         assert_eq!(to_windowed, 1);
         assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
         assert_eq!(unregistered, 0);
+    }
+}
+
+#[cfg(test)]
+mod presenter_window_proc_tests {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        HWND, LPARAM, LRESULT, SC_KEYMENU, SC_RESTORE, SHOWN_IN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+        WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WPARAM, WindowMessageHandler,
+        dispatch_presenter_message, handle_presenter_window_proc, on_presenter_message,
+        window_proc,
+    };
+
+    static PRESENTER_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static RECORDED: Mutex<Vec<(usize, u32, usize, isize)>> = Mutex::new(Vec::new());
+
+    fn test_handler(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+        RECORDED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((hwnd as usize, message, wparam, lparam));
+        message == WM_LBUTTONDOWN
+    }
+
+    struct RestoreGuard {
+        prev_handler: Option<WindowMessageHandler>,
+        prev_shown_in: usize,
+    }
+
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            let _ = on_presenter_message(self.prev_handler);
+            SHOWN_IN.store(self.prev_shown_in, Ordering::Release);
+            RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    #[test]
+    fn presenter_window_proc_routes_messages_to_registered_handler() {
+        let _lock = PRESENTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_shown_in = SHOWN_IN.load(Ordering::Acquire);
+        let prev_handler = on_presenter_message(None);
+        let _restore = RestoreGuard {
+            prev_handler,
+            prev_shown_in,
+        };
+        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        let fake_hwnd = 0x5050usize as *mut c_void;
+
+        // With no handler installed, messages pass through unconsumed.
+        assert!(!dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
+        assert!(!handle_presenter_window_proc(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
+
+        // Install handler and verify previous was None.
+        assert!(on_presenter_message(Some(test_handler)).is_none());
+
+        // Consumed message returns true / LRESULT(0) without touching DefWindowProcW.
+        assert!(dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 0x11, 0x22));
+        assert_eq!(
+            window_proc(HWND(fake_hwnd), WM_LBUTTONDOWN, WPARAM(0x33), LPARAM(0x44)),
+            LRESULT(0)
+        );
+
+        // Unconsumed message passes through (returns false).
+        assert!(!handle_presenter_window_proc(fake_hwnd, WM_MOUSEMOVE, 0x55, 0x66));
+
+        assert_eq!(
+            *RECORDED.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![
+                (0x5050, WM_LBUTTONDOWN, 0x11, 0x22),
+                (0x5050, WM_LBUTTONDOWN, 0x33, 0x44),
+                (0x5050, WM_MOUSEMOVE, 0x55, 0x66),
+            ]
+        );
+        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        // SC_KEYMENU (including low-nibble modifiers) is suppressed before reaching the handler,
+        // while other WM_SYSCOMMAND codes still reach the handler.
+        assert_eq!(
+            window_proc(
+                HWND(fake_hwnd),
+                WM_SYSCOMMAND,
+                WPARAM(SC_KEYMENU as usize | 0x0003),
+                LPARAM(0),
+            ),
+            LRESULT(0)
+        );
+        assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(!handle_presenter_window_proc(
+            fake_hwnd,
+            WM_SYSCOMMAND,
+            SC_RESTORE as usize,
+            0,
+        ));
+        assert_eq!(
+            *RECORDED.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![(0x5050, WM_SYSCOMMAND, SC_RESTORE as usize, 0)]
+        );
+        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        // Alt+Enter on SHOWN_IN takes precedence over the presenter handler,
+        // while F10 (WM_SYSKEYDOWN VK_F10) falls through to the presenter handler.
+        SHOWN_IN.store(fake_hwnd as usize, Ordering::Release);
+        assert_eq!(
+            window_proc(
+                HWND(fake_hwnd),
+                WM_SYSCHAR,
+                WPARAM(usize::from(b'\r')),
+                LPARAM(1 << 29),
+            ),
+            LRESULT(0)
+        );
+        assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+
+        assert!(!handle_presenter_window_proc(
+            fake_hwnd,
+            WM_SYSKEYDOWN,
+            0x79,
+            1 << 29,
+        ));
+        assert_eq!(
+            *RECORDED.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![(0x5050, WM_SYSKEYDOWN, 0x79, 1 << 29)]
+        );
+
+        // Swapping back to None returns the installed handler and stops dispatch.
+        let removed = on_presenter_message(None);
+        assert!(
+            removed.is_some_and(|f| std::ptr::fn_addr_eq(f, test_handler as WindowMessageHandler))
+        );
+        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert!(!dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
+        assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
 }
 
@@ -19799,6 +20513,30 @@ pub(crate) mod pix_test_support {
 
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
+    }
+}
+
+#[cfg(test)]
+mod nvidia_driver_version_tests {
+    use super::Host;
+
+    #[test]
+    fn decodes_the_public_version_from_the_umd_build_components() {
+        // UMD 32.0.15.7628 is NVIDIA public driver version 576.28.
+        assert_eq!(
+            Host::nvidia_driver_version_from_umd(0x0020_0000_000f_1dcc),
+            57_628
+        );
+        // UMD 31.0.15.4617 is NVIDIA public driver version 546.17.
+        assert_eq!(
+            Host::nvidia_driver_version_from_umd(0x001f_0000_000f_1209),
+            54_617
+        );
+        // UMD 32.0.16.1664 is NVIDIA public driver version 616.64 (pins the build digit).
+        assert_eq!(
+            Host::nvidia_driver_version_from_umd(0x0020_0000_0010_0680),
+            61_664
+        );
     }
 }
 

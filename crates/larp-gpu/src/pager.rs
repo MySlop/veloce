@@ -89,7 +89,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -188,6 +188,13 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
+/// Where the category target came from: [`BUDGET_TITLES`] until
+/// [`lower_categories`] lowers it.
+static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
+const BUDGET_TITLES: u8 = 0;
+const BUDGET_ASKED: u8 = 1;
+const BUDGET_AUTO: u8 = 2;
+
 /// The target the launch asked for (`larp run --stream-budget`) lowers
 /// the category budgets in its ratio to the console pool. Where the
 /// launch asked for none and the adapter's dedicated
@@ -216,6 +223,7 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// multiple of 64 KiB. A target at or above the native pool changes nothing.
 fn lower_categories() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
@@ -238,6 +246,7 @@ fn lower_categories() {
     // SAFETY: init is paused in the pager's open, before any hand-out;
     // the resolved counters and ten categories are live title memory.
     let Some(categories) = (unsafe { scale_categories(t, asked) }) else { return };
+    BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the native total pool stays {} MB; category target {} MB ({}), category budgets from {} MB to {} MB",
@@ -1185,6 +1194,38 @@ fn refusals_line(
     )
 }
 
+/// Refusals for the title's budget in one line's period (at least
+/// [`REFUSALS_EVERY`]) from which a budget asked for at launch is said to
+/// keep the pool full; start-up blips are a few.
+const STARVED_REFUSALS: u64 = 10_000;
+
+/// Whether the refusals `r` of one line show the budget asked for at launch
+/// ([`BUDGET_ASKED`]) keeping the pool full. Not from the use: a period of
+/// millions had more than a MB free. A budget the user did not set never is.
+fn starved_by_asked_budget(r: Refused, from: u8) -> bool {
+    from == BUDGET_ASKED && r.budget >= STARVED_REFUSALS
+}
+
+/// The WARN line, said once, of the refusals `r` said `since` the last under
+/// a `budget` (bytes) asked for at launch ([`starved_by_asked_budget`]).
+fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> String {
+    let since = since.map_or_else(
+        || "since the start".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \
+         refused for it {since}; the title asks for them again, so streamed models and textures stay \
+         lower-detail or missing. If the card has the memory, raise the Streaming budget (stream_budget \
+         in the settings menu, or --stream-budget) or leave it at default",
+        budget >> 20,
+        r.budget,
+    )
+}
+
+/// Whether [`starved_line`] was said.
+static STARVED_SAID: AtomicBool = AtomicBool::new(false);
+
 static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 /// [`Refusals::held`] as of the last report, so a report with nothing
 /// refused and nothing held skips the lock.
@@ -1228,7 +1269,11 @@ pub(crate) fn line(frames: f64) {
     };
     if let Some((r, since)) = said {
         let (used, budget) = title_use();
+        let from = BUDGET_FROM.load(Relaxed);
         tracing::info!("{}", refusals_line(r, since, used, budget));
+        if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
+            tracing::warn!("{}", starved_line(r, since, budget));
+        }
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
@@ -1636,6 +1681,32 @@ mod tests {
             "1 refusal of 0.1 MB in all for the title's budget and 0 of 0.0 MB for room in the \
              arena since the start (in use 0.0 MB of the native 0.0 MB total pool)"
         ));
+    }
+
+    #[test]
+    fn only_an_asked_budget_refusing_thousands_a_period_warns() {
+        // The reporter's period (#4320): 28,034,417 refusals under 2600 MB
+        // asked for at launch.
+        let storm = refused(28_034_417, 4_842_576_000_000, 0, 0);
+        assert!(starved_by_asked_budget(storm, BUDGET_ASKED));
+        // The user set nothing: the title's own budget, or the automatic one.
+        assert!(!starved_by_asked_budget(storm, BUDGET_AUTO));
+        assert!(!starved_by_asked_budget(storm, BUDGET_TITLES));
+        // A start-up blip, and the boundary.
+        for (n, warns) in [(4, false), (9_999, false), (10_000, true)] {
+            let r = refused(n, n << 16, 0, 0);
+            assert_eq!(starved_by_asked_budget(r, BUDGET_ASKED), warns, "{n}");
+        }
+        // Refusals for room in the arena are not the budget's.
+        let room = refused(0, 0, 1_000_000, 0);
+        assert!(!starved_by_asked_budget(room, BUDGET_ASKED));
+
+        let line = starved_line(storm, Some(Duration::from_secs(60)), 2600 << 20);
+        assert!(line.contains("2600 MB"), "{line}");
+        assert!(line.contains("28034417 streamed loads"), "{line}");
+        assert!(line.contains("in the last 60 s"), "{line}");
+        assert!(line.contains("stream_budget"), "{line}");
+        assert!(line.contains("--stream-budget"), "{line}");
     }
 
     #[test]

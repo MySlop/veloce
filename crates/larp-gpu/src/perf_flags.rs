@@ -79,7 +79,6 @@ pub(crate) fn opt_feed_unlocked() -> bool {
         "heap bytes taken with the feed's lock let go",
     )
 }
-
 #[inline]
 pub(crate) fn opt_skip_untouched_lists() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

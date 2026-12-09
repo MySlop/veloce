@@ -1884,7 +1884,6 @@ mod tests {
         assert_eq!(transition_runs(&[t(1), t(2)], &mut seen).count(), 1);
         assert_eq!(transition_runs(&[t(2), t(1)], &mut seen).count(), 1);
     }
-
     #[test]
     fn sync_none_is_kept_only_with_no_access() {
         let cases = [
