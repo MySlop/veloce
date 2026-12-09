@@ -2898,8 +2898,8 @@ mod queue_tests {
     #[test]
     fn submit_preserves_global_read_order_across_batches() {
         let mut lanes = test_lanes(32 << 20);
-        lanes.lanes.insert(1, Lane::new(0, 8));
-        lanes.lanes.insert(2, Lane::new(0, 8));
+        lanes.lanes.insert(1, Lane::new(0, 16));
+        lanes.lanes.insert(2, Lane::new(0, 16));
         for (batch, id) in [1, 2, 1].into_iter().enumerate() {
             let shared = Arc::clone(&lanes.lanes[&id].unsubmitted);
             for item in 0..4 {
