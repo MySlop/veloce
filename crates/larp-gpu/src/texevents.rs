@@ -974,7 +974,7 @@ fn send_late(late: &Arc<Late>) {
         OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let count = std::thread::available_parallelism()
-            .map_or(2, |n| texture_worker_count(n.get()));
+            .map_or(1, |n| texture_worker_count(n.get()));
         let shared = Arc::new((
             Mutex::new(std::collections::VecDeque::<Arc<Late>>::new()),
             std::sync::Condvar::new(),
@@ -3685,9 +3685,14 @@ pub(crate) struct Drained {
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
 /// Work-steals waiting items from the tail while background `larp-textures-*`
-/// workers drain FIFO from the head, then awaits any remaining in-flight items
-/// before returning. Items handled consecutively from the tail in pass 1 are
-/// skipped in pass 2; `take()` still emits all copies in exact FIFO event order.
+/// workers drain FIFO from the head, overlapping tail detiling with any
+/// in-flight `Reading` head item. Pass 2 then visits `..handled_from_tail` to
+/// wait on any item still `Reading` (pass 2 still blocks on an unfinished head
+/// item; tail stealing ensures useful work runs during that wait). Items
+/// handled consecutively from the tail in pass 1 are skipped in pass 2; any
+/// non-contiguous item handled before a `Reading` gap may be revisited in
+/// pass 2, which is a safe no-op in `read_late` once its state is no longer
+/// `Bytes::Waiting`. `take()` still emits all copies in exact FIFO event order.
 fn drain_unread_with<T>(unread: &[T], mut is_waiting: impl FnMut(&T) -> bool, mut visit: impl FnMut(&T)) {
     let mut handled_from_tail = unread.len();
     for (idx, item) in unread.iter().enumerate().rev() {
@@ -5044,9 +5049,46 @@ mod tests {
                 states[i].set(2);
             },
         );
-        // Pass 1 steals waiting items from the tail (3, 2, 1) without blocking on 0;
+        // Pass 1 steals waiting items from the tail (3, 2, 1) while 0 is in flight;
         // pass 2 visits only the remaining head range (0) without re-locking 1, 2, 3.
         assert_eq!(order, vec![3, 2, 1, 0]);
+        assert!(states.iter().all(|s| s.get() == 2));
+    }
+
+    #[test]
+    fn drain_unread_handles_non_contiguous_waiting_around_reading() {
+        // Non-contiguous [Waiting(0), Reading(1), Waiting(2)]:
+        // pass 1 steals 2 (advancing handled_from_tail to 2), skips Reading(1),
+        // and steals 0; pass 2 revisits 0 (no-op once Ready/2) and awaits 1.
+        let states = [
+            std::cell::Cell::new(0u8),
+            std::cell::Cell::new(1u8),
+            std::cell::Cell::new(0u8),
+        ];
+        let items = [0usize, 1, 2];
+        let mut visits = Vec::new();
+        let mut work_done = Vec::new();
+        drain_unread_with(
+            &items,
+            |&i| states[i].get() == 0,
+            |&i| {
+                visits.push(i);
+                match states[i].get() {
+                    0 => {
+                        work_done.push(i);
+                        states[i].set(2);
+                    }
+                    1 => {
+                        // Await in-flight Reading item until Ready.
+                        work_done.push(i);
+                        states[i].set(2);
+                    }
+                    _ => {} // Safe no-op on revisit (matches `read_late` on Ready/Gone).
+                }
+            },
+        );
+        assert_eq!(visits, vec![2, 0, 0, 1]);
+        assert_eq!(work_done, vec![2, 0, 1]);
         assert!(states.iter().all(|s| s.get() == 2));
     }
 
