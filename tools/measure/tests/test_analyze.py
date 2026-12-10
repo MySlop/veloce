@@ -241,6 +241,23 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn("crash", report["flags"])
         self.assertEqual(report["capture"]["title_exit_code"], -1073741819)
 
+    def test_crash_exit_code_as_larp_logs_it(self):
+        # The lines larp writes (larp-hle's kernel module), coloured as a redirected log keeps them.
+        for line, expected in (
+            "2026-12-06T12:00:30.000000Z \x1b[32m INFO\x1b[0m \x1b[2mlarp_hle::modules::kernel\x1b[0m\x1b[2m:\x1b[0m "
+            "title: exits \x1b[3mcode\x1b[0m\x1b[2m=\x1b[0m-1073741819 \x1b[3mfrom\x1b[0m\x1b[2m=\x1b[0mtitle+0x1234\n",
+            -1073741819,
+        ), (
+            "2026-12-06T12:00:30.000000Z  INFO larp_hle::modules::kernel: title: terminates the process "
+            "code=3221226505 from=title+0x1234\n",
+            -1073740791,
+        ):
+            with self.subTest(expected=expected):
+                code, report, _, _ = self.run_case(log_text=support.GOOD_LOG.replace("title exited with 0\n", "") + line)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+                self.assertEqual(report["capture"]["title_exit_code"], expected)
+
     def test_device_removal_in_log(self):
         log = support.GOOD_LOG + "host GPU device removed after a submission of 3 lists; device removed: DXGI_ERROR_DEVICE_REMOVED (0x887A0005)\n"
         code, report, _, _ = self.run_case(log_text=log)

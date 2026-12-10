@@ -68,6 +68,7 @@ CRASH_EXIT_CODES = frozenset((-1073740791, -1073741819, -2147483645, -1073740940
 DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270524))
 STALE_SECONDS = 24 * 60 * 60
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _LEVEL_RE = re.compile(r"(?:^|\s)(INFO|WARN|WARNING|ERROR|DEBUG|TRACE)(?=\s|$)", re.IGNORECASE | re.MULTILINE)
 _KNOWN_LINES = (
     "fps,",
@@ -353,9 +354,18 @@ def parse_log_text(text: str) -> dict:
     crash = [marker for marker in CRASH_MARKERS if marker in lower]
     device = [marker for marker in DEVICE_REMOVED_MARKERS if marker in lower]
     exit_code = None
-    match = re.search(r"title exited with(?: code)?\s+(-?\d+)", lower)
-    if match:
-        exit_code = int(match.group(1))
+    # larp logs the title's exit as a tracing field: "title: exits code=-1073741819 from=..." from the CRT's exit,
+    # "title: terminates the process code=3221225477 ..." from TerminateProcess (a u32 there). Colours between
+    # the field's name, "=" and its value are taken out first. "title exited with N" is the older wording.
+    plain = _ANSI_RE.sub("", lower)
+    matches = re.findall(
+        r"title: (?:exits|terminates the process) code=(-?\d+)|title exited with(?: code)?\s+(-?\d+)", plain
+    )
+    if matches:
+        exit_code = int("".join(matches[-1]))
+        if 2**31 <= exit_code < 2**32:
+            # The same NTSTATUS as the signed codes below, e.g. 0xC0000005.
+            exit_code -= 2**32
         if exit_code in CRASH_EXIT_CODES:
             crash.append(str(exit_code))
         if exit_code in DEVICE_REMOVED_EXIT_CODES:
