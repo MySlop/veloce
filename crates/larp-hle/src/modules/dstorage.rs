@@ -2627,7 +2627,7 @@ mod queue_tests {
         // gone (closed and removed).
         ranges(&lanes.destinations).add(request.address_destination());
         assert!(ranges(&lanes.destinations).meets(at, 4096));
-        let reads = lanes.submit(7, vec![Command::Read(request, None)], false);
+        let reads = lanes.submit(7, vec![Command::Read(QueuedRequest::new(request), None)], false);
         assert_eq!(reads, 0);
         assert!(!ranges(&lanes.destinations).meets(at, 4096), "the range of a batch that never runs stays in flight");
     }
@@ -3510,10 +3510,15 @@ mod queue_tests {
         enqueue_request(q2, &make_req(0, source_size));
         assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 2);
         {
-            let mut lanes = scheduler.lock();
             // SAFETY: test holds `q2` until `release(q2)`.
             let q_id = unsafe { (*q2).state.id };
-            lanes.submit(q_id);
+            let shared = {
+                let lanes = scheduler.lock();
+                Arc::clone(&lanes.lanes[&q_id].unsubmitted)
+            };
+            let commands = take_commands(&shared);
+            let mut lanes = scheduler.lock();
+            lanes.submit(q_id, commands, false);
             assert_eq!(lanes.lanes[&q_id].reads.len(), 1);
         }
         close(q2);
