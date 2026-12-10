@@ -10,6 +10,13 @@ that is safe to review before attaching. It never starts the title and never par
 identity hashes (`--game`, `--save`, ...) read the whole files you name, locally; only their SHA-256 digests go into
 the report.
 
+If you plan to share a Windows capture, run `analyze.py` on the PC that recorded it.
+`host.cpu` and `host.ram_bytes` describe the PC running the analyzer. Copying the same
+three input files to another PC can therefore change those fields while the captured frame
+times stay the same. For a log you received from someone else, its startup `cpu` line
+names the original processor. The first number on its `memory` line gives physical RAM
+in whole MiB. The later commit-limit number includes the page file.
+
 ```powershell
 python tools\measure\analyze.py --summary measure-out\main-1.summary.json `
   --scene-id town --measure-sec 300 --presentmon-exit 0 `
