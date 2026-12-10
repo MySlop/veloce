@@ -266,6 +266,17 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn("device_removed", report["flags"])
         self.assertEqual(report["capture"]["title_exit_code"], -2005270523)
 
+    def test_title_abort_or_terminate_is_crash(self):
+        for line in (
+            "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: aborts from=title+0x1234\n",
+            "2026-12-06T12:00:30.000000Z ERROR larp_hle::modules::kernel: title: calls terminate from=title+0x1234\n",
+        ):
+            with self.subTest(line=line):
+                log = support.GOOD_LOG.replace("title exited with 0", "title exited with 3") + line
+                code, report, _, _ = self.run_case(log_text=log)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+
     def test_unhandled_exception_is_crash(self):
         log = support.GOOD_LOG + "2026-12-06T12:00:30.000000Z ERROR larp: unhandled exception 0xe06d7363\n"
         code, report, _, _ = self.run_case(log_text=log)

@@ -48,6 +48,9 @@ CRASH_MARKERS = (
     "unhandled exception",
     "title main thread panicked",
     "panicked",
+    # larp-hle's abort and terminate: the CRT's abort exits with 3, which is no crash code.
+    "title: aborts",
+    "title: calls terminate",
 )
 DEVICE_REMOVED_MARKERS = (
     "device removed",
