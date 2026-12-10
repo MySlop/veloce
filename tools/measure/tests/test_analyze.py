@@ -248,6 +248,17 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(report["status"], "fail")
         self.assertIn("device_removed", report["flags"])
 
+    def test_device_removal_in_larp_gpu_wording(self):
+        for line in (
+            "2026-12-06T12:00:30.000000Z ERROR larp_gpu::draw: host device: removed while buffer views of the heap "
+            "were made; one of: [] why=\"The GPU device instance has been reset (0x887A0007)\" slot=12\n",
+            "2026-12-06T12:00:30.000000Z ERROR larp_gpu::host: device removal: 3 flights sent ahead\n",
+        ):
+            with self.subTest(line=line):
+                code, report, _, _ = self.run_case(log_text=support.GOOD_LOG + line)
+                self.assertEqual(code, 1)
+                self.assertIn("device_removed", report["flags"])
+
     def test_device_removal_exit_code_in_log(self):
         log = support.GOOD_LOG.replace("title exited with 0", "title exited with -2005270523")
         code, report, _, _ = self.run_case(log_text=log)

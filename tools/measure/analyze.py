@@ -51,6 +51,10 @@ CRASH_MARKERS = (
 )
 DEVICE_REMOVED_MARKERS = (
     "device removed",
+    # larp-gpu's other wordings, whose reason may carry none of the codes below (DXGI_ERROR_DEVICE_RESET,
+    # DXGI_ERROR_DRIVER_INTERNAL_ERROR): the removal context, and a removal found while views were made.
+    "device removal:",
+    "host device: removed",
     "dxgi_error_device_removed",
     "0x887a0005",
     "0x887a0006",
