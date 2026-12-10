@@ -411,7 +411,7 @@ def _percentile(ordered: list[float], p: float) -> float:
 
 
 def _effective_seconds(summary: dict, csv_seconds: float | None) -> tuple[float | None, bool]:
-    """Use the summary's duration when it is usable, else the CSV span.
+    """Use the duration covered by both the summary and the available CSV.
 
     Measurement scripts before the PresentMon v2 column fix can write
     ``seconds: 0`` even when the capture is complete.  The CSV is the
@@ -419,6 +419,8 @@ def _effective_seconds(summary: dict, csv_seconds: float | None) -> tuple[float 
     """
     seconds = _finite_float(summary.get("seconds"))
     if seconds is not None and seconds > 0:
+        if csv_seconds is not None and csv_seconds > 0:
+            return min(seconds, csv_seconds), False
         return seconds, False
     if csv_seconds is not None and csv_seconds > 0:
         return csv_seconds, True

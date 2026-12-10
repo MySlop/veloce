@@ -78,7 +78,7 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(len(times), 11)
 
     def test_metrics_computed_from_csv_when_summary_lacks_them(self):
-        summary = support.make_summary()
+        summary = support.make_summary(measure_sec=2, seconds=2.2533)
         for key in ("fps", "median_ms", "p95_ms", "p99_ms", "max_ms",
                     "frames_over_250ms", "frames_over_500ms", "frames_over_1000ms"):
             del summary[key]
@@ -510,6 +510,22 @@ class AnalyzeTests(unittest.TestCase):
         code, report, _, _ = self.run_case(summary=summary, args=["--measure-sec", "300"])
         self.assertEqual(code, 2)
         self.assertIn("incomplete_timing", report["flags"])
+
+    def test_short_csv_cannot_validate_full_length_summary(self):
+        for csv_text in (
+            support.make_csv([500.0] * 20),
+            support.make_csv([500.0] * 20, header=support.CSV_HEADER_NO_TIME, with_time=False),
+        ):
+            with self.subTest(header=csv_text.splitlines()[0]):
+                code, report, _, _ = self.run_case(summary=support.make_summary(seconds=300), csv_text=csv_text)
+                self.assertEqual(code, 2)
+                self.assertIn("incomplete_timing", report["flags"])
+                self.assertEqual(report["capture"]["seconds"], 10.0)
+
+    def test_csv_endpoint_within_timing_tolerance(self):
+        code, report, _, _ = self.run_case(csv_text=support.make_csv([500.0] * 596))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["capture"]["seconds"], 298.0)
 
     def test_missing_measure_sec_is_inconclusive(self):
         summary = support.make_summary()
