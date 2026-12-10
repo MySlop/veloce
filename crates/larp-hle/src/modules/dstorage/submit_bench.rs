@@ -19,7 +19,7 @@ fn benchmark_submit_capacity_with_real_commands() {
             for n in 0..batch {
                 let mut request = test_req(64 << 10, 0);
                 request.tag = black_box((round * batch + n) as u64);
-                let _ = try_enqueue(&shared, Command::Read(request, None));
+                let _ = try_enqueue(&shared, Command::Read(QueuedRequest::new(request), None));
             }
             let taken = take_commands(&shared);
             let mut lanes = scheduler.lock();
