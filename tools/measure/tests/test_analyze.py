@@ -287,16 +287,28 @@ class AnalyzeTests(unittest.TestCase):
             warning = json.loads(path.read_text(encoding="utf-8"))["messages"].get("advisor.nv_heap_warn")
             if warning is None:  # Untranslated messages use the English catalog.
                 continue
-            with self.subTest(locale=path.stem):
-                code, report, _, _ = self.run_case(log_text=warning + "\n" + support.GOOD_LOG)
-                self.assertEqual(code, 0)
-                self.assertNotIn("device_removed", report["flags"])
+            for prefix in ("", "larp.exe : ", ".\\larp.exe : "):
+                with self.subTest(locale=path.stem, prefix=prefix):
+                    code, report, _, _ = self.run_case(log_text=prefix + warning + "\n" + support.GOOD_LOG)
+                    self.assertEqual(code, 0)
+                    self.assertNotIn("device_removed", report["flags"])
 
     def test_real_removal_after_shader_heap_advice(self):
-        log = "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).\n"
+        log = "larp.exe : [advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).\n"
         code, report, _, _ = self.run_case(log_text=log + support.GOOD_LOG + "ERROR Present failed: 0x887A0005\n")
         self.assertEqual(code, 1)
         self.assertIn("device_removed", report["flags"])
+
+    def test_powershell_wrapped_advice_with_repeated_hresult(self):
+        lines = [r".\larp.exe : [advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut",
+                 "(risque de plantage Device Lost 0x887A0005).", "At launch.ps1:3 char:1",
+                 r"+ .\larp.exe 2>&1 | Tee-Object", "+ ~~~~~~~~~",
+                 "    + CategoryInfo          : NotSpecified: ([advisor] Le ta...st 0x887A0005).:String) [], RemoteException",
+                 "    + FullyQualifiedErrorId : NativeCommandError", ""]
+        for sep in ("\n", "\r\n"):
+            log = sep.join(lines)
+            self.assertFalse(analyze.parse_log_text(log)["device_removed"])
+            self.assertTrue(analyze.parse_log_text(log + "Present failed: 0x887A0005")["device_removed"])
 
     def test_device_removal_in_larp_gpu_wording(self):
         for line in (

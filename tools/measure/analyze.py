@@ -373,7 +373,12 @@ def parse_csv_text(text: str):
 
 def parse_log_text(text: str) -> dict:
     # The startup advisor prints a possible GPU error code in the user's language before the title runs.
-    lower = re.sub(r"(?m)^\[(?:advisor|asesor|советник)\] [^\n]*", "", text.lower())
+    tag = r"\[(?:advisor|asesor|советник)\] "
+    # Windows PowerShell 5.1 wraps the first stderr message and repeats an excerpt in CategoryInfo.
+    native = r"\S+\.exe[ \t]+:[ \t]+"
+    record = (rf"(?:\r?\n(?:(?!{native})[^\r\n]+\r?\n)*?"
+              r"[ \t]+\+ fullyqualifiederrorid[ \t]*:[ \t]*nativecommanderror\b[^\n]*)?")
+    lower = re.sub(rf"(?m)^(?:{native}{tag}[^\n]*{record}|{tag}[^\n]*)", "", text.lower())
     recognized = bool(_LEVEL_RE.search(lower)) or any(line in lower for line in _KNOWN_LINES)
     crash = [marker for marker in CRASH_MARKERS if marker in lower]
     device = [marker for marker in DEVICE_REMOVED_MARKERS if marker in lower]
