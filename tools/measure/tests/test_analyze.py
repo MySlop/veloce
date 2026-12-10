@@ -12,6 +12,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import support
@@ -224,6 +225,21 @@ class AnalyzeTests(unittest.TestCase):
         self.assertTrue(report_path.is_file())
         self.assertTrue(md_path.is_file())
         support.assert_valid_report(self, json.loads(report_path.read_text(encoding="utf-8")))
+
+    def test_unreadable_csv_still_writes_a_report(self):
+        # PresentMon can still hold the CSV open (a sharing violation on Windows).
+        real = analyze.read_text
+
+        def read_text(path):
+            if path.name.endswith(".presentmon.csv"):
+                raise PermissionError(13, "The process cannot access the file", str(path))
+            return real(path)
+
+        with mock.patch.object(analyze, "read_text", read_text):
+            code, report, _, _ = self.run_case()
+        self.assertEqual(code, 2)
+        self.assertIsNotNone(report)
+        self.assertIn("csv_unreadable", report["flags"])
 
     # -- fail: crash / device removal ---------------------------------------
 
