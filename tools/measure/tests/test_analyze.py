@@ -281,6 +281,23 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(report["status"], "fail")
         self.assertIn("device_removed", report["flags"])
 
+    def test_shader_heap_advice_is_not_a_device_removal(self):
+        locales = Path(__file__).resolve().parents[3] / "locales"
+        for path in locales.glob("*.json"):
+            warning = json.loads(path.read_text(encoding="utf-8"))["messages"].get("advisor.nv_heap_warn")
+            if warning is None:  # Untranslated messages use the English catalog.
+                continue
+            with self.subTest(locale=path.stem):
+                code, report, _, _ = self.run_case(log_text=warning + "\n" + support.GOOD_LOG)
+                self.assertEqual(code, 0)
+                self.assertNotIn("device_removed", report["flags"])
+
+    def test_real_removal_after_shader_heap_advice(self):
+        log = "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).\n"
+        code, report, _, _ = self.run_case(log_text=log + support.GOOD_LOG + "ERROR Present failed: 0x887A0005\n")
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+
     def test_device_removal_in_larp_gpu_wording(self):
         for line in (
             "2026-12-06T12:00:30.000000Z ERROR larp_gpu::draw: host device: removed while buffer views of the heap "

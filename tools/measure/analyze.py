@@ -372,8 +372,9 @@ def parse_csv_text(text: str):
 
 
 def parse_log_text(text: str) -> dict:
-    lower = text.lower()
-    recognized = bool(_LEVEL_RE.search(text)) or any(line in lower for line in _KNOWN_LINES)
+    # The startup advisor prints a possible GPU error code in the user's language before the title runs.
+    lower = re.sub(r"(?m)^\[(?:advisor|asesor|советник)\] [^\n]*", "", text.lower())
+    recognized = bool(_LEVEL_RE.search(lower)) or any(line in lower for line in _KNOWN_LINES)
     crash = [marker for marker in CRASH_MARKERS if marker in lower]
     device = [marker for marker in DEVICE_REMOVED_MARKERS if marker in lower]
     exit_code = None
