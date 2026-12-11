@@ -792,6 +792,14 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+fn physical_mapping_size(n: usize) -> Option<usize> {
+    n.checked_mul(PAGE)
+}
+
+fn physical_mapping_end(base: usize, n: usize) -> Option<usize> {
+    physical_mapping_size(n).and_then(|size| base.checked_add(size))
+}
+
 /// A reserved section (`SEC_RESERVE`), and which of its pages are committed
 /// (a bit each, in order; `commit`): once committed through any view, a page
 /// is committed for all views.
@@ -1294,6 +1302,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    let Some(end) = physical_mapping_end(base, n) else {
+        return std::ptr::null_mut();
+    };
+    let size = end - base;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     // Pages already shown where the title maps them are left as they are.
@@ -1317,7 +1329,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // waited for (else retry over the union). The lock order is always the
     // spans' wait before the table, never the table and then the wait.
     let range = |physical: &Physical| {
-        let (from, to) = reach(physical, base, n * PAGE);
+        let (from, to) = reach(physical, base, size);
         if pages.is_null() { (from, to) } else { joins(physical, from, to) }
     };
     let _changing;
@@ -1357,7 +1369,7 @@ pub extern "system" fn XMemMapPhysicalPages(
             drop(changing);
         }
     };
-    unmap(&mut physical, base, n * PAGE);
+    unmap(&mut physical, base, size);
     if pages.is_null() {
         return address;
     }
@@ -1510,7 +1522,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         };
         let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
         let runs = (0..n)
-            .filter(|&i| i == 0 || addresses[i] as usize != addresses[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
+            .filter(|&i| {
+                i == 0
+                    || physical_mapping_end(addresses[i - 1] as usize, 1) != Some(addresses[i] as usize)
+                    || clear(i) != clear(i - 1)
+            })
             .count();
         larp_gpu::mapping_note(0, 1);
         larp_gpu::mapping_note(1, n as u64);
@@ -1554,7 +1570,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         let mut run = 1;
         while i + run < n
             && !shown[i + run]
-            && address(i + run) as usize == address(i) as usize + run * PAGE
+            && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
             && clear(i + run) == clear(i)
         {
             run += 1;
@@ -2470,6 +2486,23 @@ mod tests {
         assert_eq!(rounds, 3);
         assert_eq!(waited, (0x2000, 0x6000));
         assert_eq!(settle(waited, (0x3000, 0x5000)), Ok(()));
+    }
+
+    #[test]
+    fn physical_mapping_size_rejects_overflow() {
+        assert_eq!(physical_mapping_size(usize::MAX), None);
+        assert_eq!(physical_mapping_end(usize::MAX - PAGE + 1, 2), None);
+    }
+
+    /// A span that ends exactly at the top of the address space fits, so the
+    /// guard must accept it: what it rejects is the overflow, not a base that
+    /// is merely close to `usize::MAX`.
+    #[test]
+    fn physical_mapping_end_accepts_a_span_that_reaches_the_top() {
+        let base = usize::MAX - 2 * PAGE;
+        assert_eq!(physical_mapping_end(base, 2), Some(usize::MAX));
+        // A third page does not fit past the top.
+        assert_eq!(physical_mapping_end(base, 3), None);
     }
 
     /// A complete walk's total.
