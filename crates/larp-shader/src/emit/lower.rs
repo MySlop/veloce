@@ -6180,7 +6180,7 @@ impl<'a> Lower<'a> {
     /// ([`Self::f16_narrow`]).
     fn add_halves(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_uses_native_f16() && self.mode16 != Some(3) {
+        if host_uses_native_f16() && self.float_mode.round16 != Some(3) {
             let (ha, hb) = (self.i32_to_half(a), self.i32_to_half(b));
             let r = self.s.m.bin(c, Bin::Add, ha, hb);
             return self.half_to_i32(r);
@@ -15304,7 +15304,7 @@ impl<'a> Lower<'a> {
         // Keep the f32 path whenever `v.omod != 0` so output-modifier scaling
         // happens in f32 before final half narrowing (matching `float_result`
         // at half overflow and subnormal boundaries).
-        let native_f16 = host_uses_native_f16() && self.mode16 != Some(3) && v.omod == 0;
+        let native_f16 = host_uses_native_f16() && self.float_mode.round16 != Some(3) && v.omod == 0;
         let half_result = |l: &mut Self, mut h: V| -> Result<(), Why> {
             if v.clamp {
                 h = l.unary_f16(7, h);
@@ -15629,7 +15629,7 @@ impl<'a> Lower<'a> {
         // `fma`/`fmac`/`mad`/`mac`; only bit-exact `add_f16` / `mul_f16` use native half.
         let native_f16 = float
             && host_uses_native_f16()
-            && self.mode16 != Some(3)
+            && self.float_mode.round16 != Some(3)
             && matches!(op, "add_f16" | "mul_f16");
         if native_f16 {
             let mut halves = Vec::new();
