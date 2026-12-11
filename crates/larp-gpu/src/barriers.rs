@@ -1268,6 +1268,11 @@ pub(crate) struct Transition {
     pub(crate) after: u32,
 }
 
+#[cfg(test)]
+pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
+    title_transitions(list, &[Transition { resource, subresource, before, after }]);
+}
+
 /// The legacy transitions `transitions` of one title call, in order: each
 /// the texture barrier between the layouts the specification gives the two
 /// states, with every access either holds (sync ALL to ALL), recorded as a
