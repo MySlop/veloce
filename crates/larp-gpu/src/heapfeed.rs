@@ -2564,9 +2564,13 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let out = if guard.queued.is_empty() {
         None
     } else {
-        let queued = std::mem::take(&mut guard.queued);
+        let queued = guard.trim_queued(number);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-        guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
+        if queued.is_empty() {
+            None
+        } else {
+            guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
+        }
     };
     drop(guard);
     count(HELD_US, held.elapsed().as_micros() as u64);
