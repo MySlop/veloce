@@ -394,7 +394,7 @@
     "setting.people_texture_limit.label": "Текстуры персонажей",
     "setting.pom_quality.about": "Качество рельефных поверхностей (Parallax Occlusion Mapping).",
     "setting.pom_quality.label": "Качество POM-рельефа",
-    "setting.ray_reconstruction.about": "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (requires nvngx_dlssd.dll).",
+    "setting.ray_reconstruction.about": "DLSS Ray Reconstruction очищает трассированные отражения и тени с использованием G-buffer гайдов. Переключается на лету без перезапуска. Видеокарты NVIDIA (нужен nvngx_dlssd.dll).",
     "setting.ray_reconstruction.label": "Ray Reconstruction",
     "setting.reflection_quality.about": "Качество отражений.",
     "setting.reflection_quality.label": "Качество отражений",

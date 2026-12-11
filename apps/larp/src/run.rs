@@ -592,9 +592,13 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         image.hook_import(DLL, symbol, entry)?;
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
+    if dlss::rr_available() {
+        println!("dlss           Ray Reconstruction: {}", larp_hle::rr::status());
+    }
     if crate::hooks::upscaler_mode(image.base(), &mode) {
-        // Apply title spatial denoiser patches when DLSS Ray Reconstruction is ready and enabled.
-        apply_denoiser_patches(hash, image.base(), dlss::rr_available() && larp_hle::rr::asked());
+        // Keep the title's spatial denoisers intact by default (PR #5866): patching them hurt
+        // wet/dusk FPS by -16%..-34% and broke live F10 toggling. Only patch on explicit LARP_TITLE_DENOISERS=0.
+        apply_denoiser_patches(hash, image.base());
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
@@ -606,18 +610,14 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     Ok(())
 }
 
-fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
+fn apply_denoiser_patches(hash: &str, base: usize) {
     let Some(build) = larp_game::identify(hash) else {
         return;
     };
     let setting = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
     let setting = setting.trim();
-    let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "1" {
-        ("", &[])
-    } else if setting == "0" {
+    let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "0" {
         ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
-    } else if rr_active {
-        ("Ray Reconstruction", &[build.denoiser_filters])
     } else {
         ("", &[])
     };

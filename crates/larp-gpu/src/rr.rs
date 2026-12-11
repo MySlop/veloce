@@ -1,10 +1,13 @@
 //! DLSS Ray Reconstruction (`NVSDK_NGX_Feature_SuperSamplingDenoising = 13`) in place of
-//! DLSS Super Resolution when `LARP_RR=1` or `settings.ini` enables `ray_reconstruction`.
+//! DLSS Super Resolution when `LARP_RR=1` or F10 / `settings.ini` enables `ray_reconstruction`.
 //!
 //! Converts the title's G-buffer targets into linear diffuse albedo (`RGBA16F`),
-//! integrated specular albedo (`RGBA16F`, `EnvBRDFApprox2`), and world-space normals + linear
-//! roughness (`RGBA16F`, decoded from 24-bit octahedral normals and `1 - gloss`). Falls back to
-//! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
+//! integrated specular albedo (`RGBA16F`, `EnvBRDFApprox2` with signed `N·V`),
+//! world-space normals + linear roughness (`RGBA16F`, decoded from 24-bit octahedral normals
+//! and `1 - gloss`), real reflection hit distance (`R16F`, decoded from full-res `RGBA16F` or
+//! half-res `RG16F` reflection hit buffers), and an HDR emissive reactive mask (`R8_UNORM`).
+//! Falls back to DLSS Super Resolution transparently on any frame whose G-buffer or HDR input
+//! is absent.
 
 mod convert;
 pub(crate) mod gbuffer;
@@ -30,8 +33,19 @@ static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
-static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+static HIT_FULL: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+static HIT_HALF: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HitKind {
+    /// Full-res `71883e40620a567a` `Srv s1+16` (`RGBA16F`): `.x` is signed bilateral-upsampled
+    /// reflection hit distance in meters (`±10000.0` miss sentinel).
+    FullResSigned,
+    /// Half-res `63381c3250b287fa` `Srv s1+16` (`RG16F`): `.x` is Euclidean reflection hit
+    /// distance in meters (`< 0.0` miss sentinel).
+    HalfResSignedMiss,
+}
 
 fn env_flag(name: &str) -> Option<bool> {
     let v = std::env::var(name).ok()?;
@@ -52,6 +66,9 @@ pub fn ask(on: Option<bool>) {
         Some(true) => 2,
     };
     ASKED_OVERRIDE.store(code, Relaxed);
+    if !asked() {
+        release_guides();
+    }
 }
 
 pub fn asked() -> bool {
@@ -62,8 +79,17 @@ pub fn asked() -> bool {
     }
 }
 
+fn ready_from(asked: bool, nvidia: bool, available: bool, given_up: bool) -> bool {
+    asked && nvidia && available && !given_up
+}
+
 pub(crate) fn ready() -> bool {
-    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
+    ready_from(
+        asked(),
+        larp_shader::emit::host_nvidia(),
+        crate::dlss::rr_available(),
+        GIVEN_UP.load(Relaxed),
+    )
 }
 
 pub fn status() -> String {
@@ -308,6 +334,9 @@ impl View {
             return None;
         }
         let position = [w(48), w(49), w(50)];
+        if !position.iter().all(|p| p.is_finite()) {
+            return None;
+        }
         let mut world_to_view = rotation;
         // Row-vector convention (`v_row * M`): row 3 holds `-pos * R` so `[pos, 1] * WTV == [0, 0, 0, 1]`.
         for j in 0..3 {
@@ -322,14 +351,18 @@ pub(crate) fn note_view(words: &[u32]) {
     if let Some(view) = View::of_constants(words) {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
-            tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
+            tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, scale = ?view.scale, "Ray Reconstruction: captured camera view");
         }
         *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
     }
 }
 
-pub(crate) fn note_hit_distance(resource: usize) {
-    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+pub(crate) fn note_hit_distance(resource: usize, kind: HitKind) {
+    let slot = match kind {
+        HitKind::FullResSigned => &HIT_FULL,
+        HitKind::HalfResSignedMiss => &HIT_HALF,
+    };
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
 }
 
 pub(crate) fn view() -> Option<View> {
@@ -365,6 +398,14 @@ pub(crate) fn eval_succeeded() {
     USED.fetch_add(1, Relaxed);
 }
 
+pub(crate) fn creation_failed() {
+    let _ = fallback("NGX could not create the Ray Reconstruction feature");
+}
+
+pub(crate) fn release_guides() {
+    convert::release_targets();
+}
+
 pub(crate) fn eval_failed(code: u32) {
     let _ = fallback(&format!("NGX EvaluateFeature refused Ray Reconstruction ({code:#x})"));
     if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
@@ -378,9 +419,11 @@ pub(crate) struct Guides {
     pub normals: ID3D12Resource,
     pub roughness: Option<ID3D12Resource>,
     pub hit: Option<ID3D12Resource>,
+    pub reactive: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
     pub converted: bool,
+    pub view: Option<View>,
     _held: Vec<crate::resource::Held>,
 }
 
@@ -422,7 +465,62 @@ fn prepared_texture(
     Ok(tex.clone())
 }
 
-pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Guides> {
+fn hit_format_matches(kind: HitKind, format: u32) -> bool {
+    match kind {
+        // RGBA16F or RGBA16_TYPELESS (`71883e40620a567a` `Srv s1+16`).
+        HitKind::FullResSigned => matches!(format, 9 | 10),
+        // RG16F or RG16_TYPELESS (`63381c3250b287fa` `Srv s1+16`).
+        HitKind::HalfResSignedMiss => matches!(format, 33 | 34),
+    }
+}
+
+fn resolve_hit(
+    list: &HostList,
+    render: [u32; 2],
+    now: u64,
+    held: &mut Vec<crate::resource::Held>,
+) -> Option<(ID3D12Resource, HitKind)> {
+    if env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) == Some(false) {
+        return None;
+    }
+    let candidates = [
+        (*HIT_FULL.lock().unwrap_or_else(|e| e.into_inner()), HitKind::FullResSigned, render),
+        (
+            *HIT_HALF.lock().unwrap_or_else(|e| e.into_inner()),
+            HitKind::HalfResSignedMiss,
+            [render[0].div_ceil(2), render[1].div_ceil(2)],
+        ),
+    ];
+    for (noted, kind, min_size) in candidates {
+        let Some((res, frame)) = noted else {
+            continue;
+        };
+        if now.saturating_sub(frame) > FRESH_FRAMES {
+            continue;
+        }
+        let Ok(tex) = prepared_texture(list, res, "specular hit distance", held, min_size) else {
+            continue;
+        };
+        // SAFETY: live D3D12 resource.
+        let desc = unsafe { tex.GetDesc() };
+        let fmt = desc.Format.0 as u32;
+        if hit_format_matches(kind, fmt) {
+            static LOGGED_HIT: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_HIT.swap(true, Relaxed) {
+                tracing::info!(
+                    ?kind,
+                    size = format_args!("{}x{}", desc.Width, desc.Height),
+                    format = fmt,
+                    "Ray Reconstruction: captured reflection specular hit distance"
+                );
+            }
+            return Some((tex, kind));
+        }
+    }
+    None
+}
+
+pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, color: Option<&ID3D12Resource>) -> Option<Guides> {
     if !ready() {
         return None;
     }
@@ -445,23 +543,15 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Gu
     } else {
         return fallback(&format!("G-buffer {} not yet seen", gbuffer::pass_key(&map.pass)));
     };
-    if now.saturating_sub(bound.frame) > FRESH_FRAMES {
+    if bound.epoch != gbuffer::current_epoch() && now.saturating_sub(bound.frame) > FRESH_FRAMES {
         return fallback(&format!("G-buffer {} not bound in the last {FRESH_FRAMES} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
-    let mut hit_tex = None;
-    if env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) != Some(false) {
-        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
-            && now.saturating_sub(frame) <= FRESH_FRAMES
-            && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
-        {
-            hit_tex = Some(tex);
-        }
-    }
+    let hit_tex = resolve_hit(list, render, now, &mut held);
+    let reactive_color = if env_flag("LARP_RR_REACTIVE") == Some(false) { None } else { color };
+    let camera_view = view();
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
-        let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
+        let addr = bound.slot(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
     if map.converts() {
@@ -503,20 +593,23 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Gu
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), view()) {
+        let hit_arg = hit_tex.as_ref().map(|(t, k)| (t, *k));
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_arg, reactive_color, camera_view) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
-        let [albedo, specular, normals, hit_out] = made;
+        let [albedo, specular, normals, hit_out, reactive_out] = made;
         return Some(Guides {
             albedo,
             specular,
             normals,
             roughness: None,
             hit: hit_tex.map(|_| hit_out),
+            reactive: reactive_color.map(|_| reactive_out),
             specular_mv,
             packed: true,
             converted: true,
+            view: camera_view,
             _held: held,
         });
     }
@@ -540,20 +633,17 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Gu
         },
     };
     let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok());
-    let hit = hit_tex.filter(|t| {
-        // SAFETY: live texture.
-        let desc = unsafe { t.GetDesc() };
-        desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
-    });
     Some(Guides {
         albedo,
         specular,
         normals,
         roughness,
-        hit,
+        hit: None,
+        reactive: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,
+        view: camera_view,
         _held: held,
     })
 }
@@ -570,6 +660,27 @@ mod tests {
         assert_eq!((map.normals_kind, map.specular_kind, map.roughness), (Normals::Oct24, Specular::F0Squared, Roughness::Gloss(1)));
         assert!(map.converts());
         assert_eq!(map.roughness_slot(), 1);
+    }
+
+    #[test]
+    fn ray_reconstruction_is_not_ready_on_a_host_that_is_not_nvidias() {
+        assert!(ready_from(true, true, true, false));
+        assert!(!ready_from(true, false, true, false));
+        assert!(!ready_from(false, true, true, false));
+        assert!(!ready_from(true, true, false, false));
+        assert!(!ready_from(true, true, true, true));
+    }
+
+    #[test]
+    fn hit_format_filter_accepts_real_reflection_buffers_and_rejects_primary_depth() {
+        // Real reflection hit-distance buffers: full-res RGBA16F (10/9) and half-res RG16F (34/33).
+        assert!(hit_format_matches(HitKind::FullResSigned, 10));
+        assert!(hit_format_matches(HitKind::FullResSigned, 9));
+        assert!(hit_format_matches(HitKind::HalfResSignedMiss, 34));
+        assert!(hit_format_matches(HitKind::HalfResSignedMiss, 33));
+        // Primary camera depth (R32_FLOAT = 41) must NEVER be accepted as reflection hit distance.
+        assert!(!hit_format_matches(HitKind::FullResSigned, 41));
+        assert!(!hit_format_matches(HitKind::HalfResSignedMiss, 41));
     }
 
     #[test]
@@ -592,7 +703,6 @@ mod tests {
 
     #[test]
     fn view_world_to_view_maps_camera_position_to_origin() {
-        // 90-deg yaw rotation around Z: view_to_world rows, world_to_view = transpose.
         let r = [
             [0.0f32, -1.0, 0.0, 0.0],
             [1.0, 0.0, 0.0, 0.0],

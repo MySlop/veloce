@@ -2146,28 +2146,28 @@ mod rr_start_tests {
     }
 
     #[test]
-    fn off_at_start_to_on_keeps_running_state_locked() {
+    fn off_to_on_updates_running_state_live() {
         let _guard = RR_TEST_LOCK.lock().unwrap();
         let (mut s, idx) = make_rr_state(Some(0), "off_to_on");
         assert!(!larp_gpu::rr::asked());
         menu::change(&mut s, idx, Some(1));
         assert_eq!(s.opts[idx].wanted, Some(1));
-        assert_eq!(s.opts[idx].running, Some(0));
-        assert!(!larp_gpu::rr::asked(), "enabling RR at runtime must not flip active session state");
+        assert_eq!(s.opts[idx].running, Some(1));
+        assert!(larp_gpu::rr::asked(), "enabling RR live must activate RR immediately");
         assert!(s.file.text().contains("ray_reconstruction = on"));
         let _ = std::fs::remove_file(&s.path);
         larp_gpu::rr::ask(None);
     }
 
     #[test]
-    fn on_at_start_to_off_keeps_running_state_locked() {
+    fn on_to_off_updates_running_state_live() {
         let _guard = RR_TEST_LOCK.lock().unwrap();
         let (mut s, idx) = make_rr_state(Some(1), "on_to_off");
         assert!(larp_gpu::rr::asked());
         menu::change(&mut s, idx, Some(0));
         assert_eq!(s.opts[idx].wanted, Some(0));
-        assert_eq!(s.opts[idx].running, Some(1));
-        assert!(larp_gpu::rr::asked(), "disabling RR at runtime must not flip active session state");
+        assert_eq!(s.opts[idx].running, Some(0));
+        assert!(!larp_gpu::rr::asked(), "disabling RR live must deactivate RR immediately");
         assert!(s.file.text().contains("ray_reconstruction = off"));
         let _ = std::fs::remove_file(&s.path);
         larp_gpu::rr::ask(None);

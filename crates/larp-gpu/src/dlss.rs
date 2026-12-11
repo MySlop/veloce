@@ -1692,6 +1692,29 @@ fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -
     Some([[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]])
 }
 
+/// The guides one RR evaluation binds under the names NGX reads them.
+/// NGX retains the last value given to a key, so any absent optional guide
+/// must be bound as null rather than left pointing to a previous frame.
+fn guide_bindings(
+    albedo: *mut c_void,
+    specular: *mut c_void,
+    normals: *mut c_void,
+    roughness: Option<*mut c_void>,
+    hit: Option<*mut c_void>,
+    reactive: Option<*mut c_void>,
+    specular_mv: Option<*mut c_void>,
+) -> [(&'static std::ffi::CStr, *mut c_void); 7] {
+    [
+        (c"DLSS.Input.DiffuseAlbedo", albedo),
+        (c"DLSS.Input.SpecularAlbedo", specular),
+        (c"GBuffer.Normals", normals),
+        (c"GBuffer.Roughness", roughness.unwrap_or(std::ptr::null_mut())),
+        (c"DLSSD.SpecularHitDistance", hit.unwrap_or(std::ptr::null_mut())),
+        (c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut())),
+        (c"GBuffer.SpecularMvec", specular_mv.unwrap_or(std::ptr::null_mut())),
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn set_eval_common(
     map: &Map,
@@ -1859,7 +1882,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (title_depth, title_vectors) = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+        let color_res = input_resource(list, color);
+        let found = (color_res.map(ID3D12Resource::as_raw), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -1888,15 +1912,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         let mut rr_converted = false;
         let mut evaluated_rr = false;
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags) {
+        let rr_guides = crate::rr::gather(list, render, ctx.flags, color_res);
+        crate::rr::gbuffer::advance_epoch();
+        if let Some(guides) = rr_guides {
             rr_converted = guides.converted;
             let (rr_feature, made_rr) = ensure_rr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure, guides.packed);
             if let Some(rr_feature) = rr_feature {
+                crate::cardzones::own(list, "layer: upscaler (DLSS Ray Reconstruction)");
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                 let rr_reset = reset || crate::rr::switching(true);
-                let wtv = crate::rr::view().map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                let matrices = guides.view.and_then(|v| {
+                    view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted)
+                        .map(|clip| (v.world_to_view, clip))
+                });
                 let (result, rr_reset) = {
                     let _held = lock();
                     if rr_feature.history.skipped(dispatch) && !rr_reset {
@@ -1910,14 +1939,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     }
                     let rr_reset = rr_feature.history.needs_reset(dispatch, rr_reset);
                     set_eval_common(&map, color, out, depth, vectors, exposure, jitter, scale, render, frame_ms, pre_exposure, rr_reset);
-                    map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
-                    map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
-                    map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
-                    map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
-                    map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
+                    for (name, value) in guide_bindings(
+                        guides.albedo.as_raw(),
+                        guides.specular.as_raw(),
+                        guides.normals.as_raw(),
+                        guides.roughness.as_ref().map(Interface::as_raw),
+                        guides.hit.as_ref().map(Interface::as_raw),
+                        guides.reactive.as_ref().map(Interface::as_raw),
+                        guides.specular_mv.as_ref().map(Interface::as_raw),
+                    ) {
+                        map.set_resource(name, value);
+                    }
+                    let (world_to_view, clip) = matrices.as_ref().map_or(
+                        (std::ptr::null(), std::ptr::null()),
+                        |(w, c)| (w.as_ptr().cast(), c.as_ptr().cast()),
+                    );
+                    map.set_pointer(c"WorldToViewMatrix", world_to_view);
+                    map.set_pointer(c"ViewToClipMatrix", clip);
                     // SAFETY: open host list, live RR feature and parameter map.
                     let result = unsafe { (ngx.evaluate)(raw, rr_feature.handle as *const c_void, map.params, std::ptr::null()) };
                     rr_feature.history.evaluated(dispatch, result);
@@ -1937,16 +1975,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 } else {
                     crate::rr::eval_failed(result);
                 }
-            } else if made_rr {
-                state.after_foreign(list);
-                crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+            } else {
+                if made_rr || rr_converted {
+                    state.after_foreign(list);
+                    crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+                }
+                crate::rr::creation_failed();
             }
         }
 
         if !evaluated_rr {
-            if !crate::rr::asked() {
+            if !crate::rr::ready() {
                 let idle_rr = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take();
                 drop(idle_rr);
+                crate::rr::release_guides();
             }
             let (feature, made_here) = ensure_sr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure);
             let Some(feature) = feature else {
@@ -2107,6 +2149,37 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn a_guide_a_frame_lacks_is_bound_as_null_not_the_last_frames_texture() {
+        let g = |addr: usize| addr as *mut c_void;
+        let full = guide_bindings(g(0x1000), g(0x2000), g(0x3000), Some(g(0x4000)), Some(g(0x5000)), Some(g(0x6000)), Some(g(0x7000)));
+        assert!(full.iter().all(|(_, v)| !v.is_null()));
+        let names: Vec<&str> = full.iter().map(|(n, _)| n.to_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "DLSS.Input.DiffuseAlbedo",
+                "DLSS.Input.SpecularAlbedo",
+                "GBuffer.Normals",
+                "GBuffer.Roughness",
+                "DLSSD.SpecularHitDistance",
+                "DLSS.Input.Bias.Current.Color.Mask",
+                "GBuffer.SpecularMvec",
+            ]
+        );
+        let partial = guide_bindings(g(0x1000), g(0x2000), g(0x3000), None, None, None, None);
+        for (name, value) in partial {
+            let optional = matches!(
+                name.to_str().unwrap(),
+                "GBuffer.Roughness"
+                    | "DLSSD.SpecularHitDistance"
+                    | "DLSS.Input.Bias.Current.Color.Mask"
+                    | "GBuffer.SpecularMvec"
+            );
+            assert_eq!(value.is_null(), optional, "{name:?}");
+        }
     }
 }
 

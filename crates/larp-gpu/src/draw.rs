@@ -2337,6 +2337,9 @@ impl Sent {
         }
         let changed = &values[range.clone()];
         add(N::RootConstants, 1);
+        if compute && values.len() >= 51 && crate::rr::ready() {
+            crate::rr::note_view(values);
+        }
         let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
         // SAFETY: the caller covers the parameter. Words outside the span are
         // already set on this list for this signature and bind point.
@@ -5447,14 +5450,21 @@ impl State {
                 }
                 addr
             }
-            View::Placed(_, _, desc) => u64::from(desc[10]) | (u64::from(desc[11]) << 32),
+            View::Placed(_, resource, desc) => {
+                const BUFFER: u32 = 1;
+                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+                if resource[0] != BUFFER || byte_offset + want > size {
+                    return Vec::new();
+                }
+                u64::from(desc[10]) | (u64::from(desc[11]) << 32)
+            }
             _ => match crate::descriptor::host::buffer_range(&view) {
                 Some((addr, size)) if byte_offset + want <= size => addr,
                 _ => return Vec::new(),
             },
         };
         let mut bytes = vec![0u8; count * 4];
-        if !crate::host::read_into((addr + byte_offset) as *const u8, &mut bytes) {
+        if !addr.checked_add(byte_offset).is_some_and(|at| crate::host::read_into(at as *const u8, &mut bytes)) {
             return Vec::new();
         }
         bytes
@@ -5468,24 +5478,20 @@ impl State {
         compute: bool,
         slot: u8,
         offset_dwords: u32,
-    ) -> Option<(usize, ID3D12Resource, D3D12_RESOURCE_DESC)> {
+    ) -> Option<usize> {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return None;
         };
         let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
         let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-        let resource = match view {
-            View::Shader(r, _) | View::Unordered(r, ..) => r,
-            _ => return None,
-        };
-        let host_res = crate::resource::host_resource(resource as This)?;
-        // SAFETY: live D3D12 resource.
-        let desc = unsafe { host_res.GetDesc() };
-        Some((resource, host_res.clone(), desc))
+        match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
+            _ => None,
+        }
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
-        if !crate::rr::asked() {
+        if !crate::rr::ready() {
             return;
         }
         if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
@@ -5493,11 +5499,17 @@ impl State {
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
+            // Full-res bilateral-upsampled reflection hit distance (`Srv s1+16`, `RGBA16F`, abs(.x) meters).
+            if let Some(resource) = self.resolve_table_resource(true, 1, 16) {
+                crate::rr::note_hit_distance(resource, crate::rr::HitKind::FullResSigned);
+            }
         }
+        // Half-res SSR/RT reflection hit distance (`Srv s1+16`, `RG16F`, .x meters, <0 miss).
+        // Do NOT hook `s1+56` (`R32_FLOAT`): that is half-res primary camera linear depth, not hit distance.
         if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
-            && let Some((resource, _, _)) = self.resolve_table_resource(true, 1, 56)
+            && let Some(resource) = self.resolve_table_resource(true, 1, 16)
         {
-            crate::rr::note_hit_distance(resource);
+            crate::rr::note_hit_distance(resource, crate::rr::HitKind::HalfResSignedMiss);
         }
     }
     /// The host slot of the title's slot that the table entry `u` names,
