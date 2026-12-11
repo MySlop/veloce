@@ -3463,6 +3463,34 @@ fn create() -> windows::core::Result<Host> {
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
+        let is_software = adapter.as_ref().is_some_and(|a| {
+            a.GetDesc1()
+                .is_ok_and(|d| d.VendorId == 0x1414 || (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0)
+        });
+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let hw_native_f16 = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut o4).cast(),
+                size_of_val(&o4) as u32,
+            )
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool();
+        let native_f16_override = larp_shader::emit::host_native_f16_override();
+        let native_f16 = larp_shader::emit::resolve_host_native_f16(
+            hw_native_f16,
+            nvidia,
+            is_software,
+            native_f16_override,
+        );
+        larp_shader::emit::set_host_uses_native_f16(native_f16);
+        tracing::info!(
+            native_f16,
+            hw_native_f16,
+            nvidia,
+            override_env = ?native_f16_override,
+            "host device: native 16-bit shader ops"
+        );
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
