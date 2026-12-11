@@ -133,9 +133,16 @@ impl Bucket {
                     VramTier::Large => HEAP,
                 }
             }
-            Bucket::CardRtTransient | Bucket::CardCopies => match tier {
+            Bucket::CardRtTransient => match tier {
                 VramTier::Small => HEAP_SMALL_TRANSIENT,
                 VramTier::Mid => HEAP_MID,
+                VramTier::Large => HEAP,
+            },
+            // Uploaded buffer copies (`Pool::Copies`) must place every buffer
+            // up to `MOST` (32 MiB) across all VRAM tiers (`shadow.rs`), so
+            // `Small` and `Mid` both use 32 MiB heaps.
+            Bucket::CardCopies => match tier {
+                VramTier::Small | VramTier::Mid => HEAP_MID,
                 VramTier::Large => HEAP,
             },
             Bucket::CardPersistent => match tier {
@@ -162,10 +169,11 @@ impl Bucket {
                     VramTier::Mid | VramTier::Large => MOST,
                 }
             }
-            Bucket::CardRtTransient | Bucket::CardCopies => match tier {
+            Bucket::CardRtTransient => match tier {
                 VramTier::Small => HEAP_SMALL_TRANSIENT,
                 VramTier::Mid | VramTier::Large => MOST,
             },
+            Bucket::CardCopies => MOST,
             Bucket::CardPersistent => match tier {
                 VramTier::Small => HEAP_SMALL_PERSISTENT,
                 VramTier::Mid | VramTier::Large => HEAP_LARGE_PERSISTENT,
@@ -1040,7 +1048,9 @@ mod tests {
             assert_eq!(b.heap_size_for(VramTier::Large), HEAP, "{b:?}");
             assert_eq!(b.most_size_for(VramTier::Large), MOST, "{b:?}");
         }
-        assert_eq!(Bucket::CardCopies.heap_size_for(VramTier::Small), HEAP_SMALL_TRANSIENT);
+        assert_eq!(Bucket::CardCopies.heap_size_for(VramTier::Small), HEAP_MID);
+        assert_eq!(Bucket::CardCopies.most_size_for(VramTier::Small), MOST);
+        assert_eq!(Bucket::CardRtTransient.heap_size_for(VramTier::Small), HEAP_SMALL_TRANSIENT);
         assert_eq!(Bucket::CardPersistent.heap_size_for(VramTier::Mid), HEAP_LARGE_PERSISTENT);
         assert_eq!(Bucket::Upload.spare_limit(), 2);
         assert_eq!(Bucket::ReadBack.spare_limit(), 2);

@@ -99,6 +99,7 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 /// is lower. Call before the title runs.
 pub fn ask(budget: Option<u64>) {
     ASKED.store(budget.unwrap_or(0), Relaxed);
+    VRAM_TIER.store(TIER_UNINIT, Relaxed);
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
     }
@@ -180,7 +181,7 @@ fn look() -> (Option<Figures>, u64) {
             system,
             used,
         };
-        VRAM_TIER.store(tier_for_budget(f.budget) as u8, Relaxed);
+        let _ = VRAM_TIER.compare_exchange(TIER_UNINIT, tier_for_budget(f.budget) as u8, Relaxed, Relaxed);
         crate::perflog::note_vram(f.used, f.target(), f.budget, shared);
         f
     });
@@ -451,8 +452,9 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 }
 
 /// Coarse VRAM tier used by placed-buffer heap sizing (`crate::heaps`).
-/// Cached atomically on every [`look`] update so hot-path allocations never
-/// take [`LOOK`].
+/// Latched atomically on the first [`look`] update (reset by [`ask`]) so
+/// hot-path allocations never take [`LOOK`] and transient WDDM budget dips
+/// never oscillate heap sizing mid-session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum VramTier {
