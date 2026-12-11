@@ -2020,6 +2020,34 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Checks that `[request.offset, request.offset + size)` fits inside
+/// `request.source`'s file before allocating a read buffer, so a bad or past-EOF
+/// request (up to `u32::MAX`) fails with [`END_OF_FILE`] without spending memory.
+fn check_file_range(request: &Request, size: usize) -> Result<(), HRESULT> {
+    if size == 0 {
+        return Ok(());
+    }
+    let Some(state) = source_file(request) else {
+        return Ok(());
+    };
+    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
+    if request
+        .offset
+        .checked_add(size as u64)
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(END_OF_FILE);
+    }
+    Ok(())
+}
+
+/// Reads `request.source`'s file for `source_size` bytes at `offset` into a
+/// `Vec<u8>`, validating the range first.
+#[cfg(test)]
+fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+    Ok(read_file(request, request.source_size as usize)?.to_vec())
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Held, HRESULT> {
@@ -2050,7 +2078,8 @@ impl std::ops::Deref for Held {
 }
 
 /// Reads `size` bytes at the request's offset from its file into a buffer of
-/// ours: past the file cache with `LARP_DSTORAGE_IO=direct` when a handle
+/// ours: validates the range against the file's length first ([`check_file_range`]),
+/// then reads past the file cache with `LARP_DSTORAGE_IO=direct` when a handle
 /// for that could be reopened (no copy, [`read_direct_source`]), else
 /// through the title's handle into a spare buffer ([`Scratch::dirty`]).
 ///
@@ -2058,6 +2087,10 @@ impl std::ops::Deref for Held {
 /// unbuffered read must be whole sectors, so a file that ends inside the
 /// last one reports the end even where the bytes are there.
 fn read_file(request: &Request, size: usize) -> Result<Scratch, HRESULT> {
+    check_file_range(request, size)?;
+    if size == 0 {
+        return Ok(Scratch::dirty(0));
+    }
     if let Some(file) = source_file(request).and_then(File::direct_handle) {
         match read_direct_source(file, request.offset, size) {
             Ok(Some(scratch)) => return Ok(scratch),
@@ -3605,6 +3638,35 @@ mod queue_tests {
         release(q4);
 
         assert_eq!(release::<File>(file), 0);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A file read whose range runs past the file's end fails with
+    /// `END_OF_FILE` before the request's size is allocated.
+    #[test]
+    fn a_past_eof_file_read_fails_without_allocating_source_size() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-eof-{}.bin", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: u32::MAX,
+            source: file.cast_const(),
+            offset: 2,
+            source_size: u32::MAX,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
+        assert_eq!(read_source(&request).err(), Some(END_OF_FILE));
+        // A range that fits is still read, and its bytes still come back.
+        let in_range = Request { offset: 1, source_size: 4, ..request };
+        assert_eq!(read_file_bytes(&in_range).unwrap(), b"ello");
+        release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
 }
