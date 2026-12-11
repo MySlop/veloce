@@ -59,12 +59,17 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Default heap size and maximum placed buffer size on >= 10 GB cards
-/// (larger buffers are committed). On small cards (<= 8 GB VRAM) `Kind::Card`
-/// is split into lifetime- and chunk-size-segregated buckets with 4-16 MiB
-/// heaps so permanent 64 KiB buffers and long-lived RT chunks cannot pin or
-/// Swiss-cheese 32 MiB streaming geometry heaps.
+/// Default heap sizes and maximum placed buffer size (`MOST = 32 MiB`, larger
+/// buffers are committed).
+/// - `Large` (>= 14 GiB budget, 16-32 GB VRAM): 128 MiB heaps for chunked and
+///   transient buckets, 16 MiB for permanent small buffers.
+/// - `Mid` (10..14 GiB budget, 12 GB VRAM): 32 MiB heaps matching `MOST` so
+///   tail waste and empty spares stay 4x smaller without forcing committed
+///   fallbacks.
+/// - `Small` (< 10 GiB budget, <= 8 GB VRAM): 4-16 MiB heaps so permanent and
+///   long-lived allocations cannot pin or Swiss-cheese streaming geometry heaps.
 const HEAP: u64 = 128 << 20;
+const HEAP_MID: u64 = 32 << 20;
 const HEAP_SMALL_CHUNKED: u64 = 8 << 20;
 const HEAP_SMALL_TRANSIENT: u64 = 16 << 20;
 const HEAP_SMALL_PERSISTENT: u64 = 4 << 20;
@@ -84,7 +89,7 @@ const STEP: u64 = 64 << 10;
 /// Internal sub-pools separating `Kind::Card` allocations by lifetime and
 /// granularity so small long-lived/permanent pieces never fragment or pin
 /// heaps used by larger streaming or per-frame transient buffers.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 enum Bucket {
     /// 4 MiB streaming geometry tile chunks (`Pool::Geometry`).
@@ -97,14 +102,18 @@ enum Bucket {
     CardRtSlabs = 3,
     /// Per-frame transient RT scratch, decoded inputs, and instance buffers.
     CardRtTransient = 4,
+    /// Long-lived uploaded buffer object copies (`Pool::Copies`), isolated
+    /// from per-frame `CardRtTransient` buffers so they cannot pin transient
+    /// heaps.
+    CardCopies = 5,
     /// Permanent small card buffers (`indirect_scratch`, empty RT TLAS).
-    CardPersistent = 5,
-    Upload = 6,
-    ReadBack = 7,
-    Shared = 8,
+    CardPersistent = 6,
+    Upload = 7,
+    ReadBack = 8,
+    Shared = 9,
 }
 
-const BUCKETS: usize = 9;
+const BUCKETS: usize = 10;
 
 impl Bucket {
     fn place(self) -> crate::hostmem::Place {
@@ -114,18 +123,25 @@ impl Bucket {
         }
     }
 
-    fn heap_size(self) -> u64 {
-        let small = crate::cardmem::is_small_card();
+    fn heap_size_for(self, tier: crate::cardmem::VramTier) -> u64 {
+        use crate::cardmem::VramTier;
         match self {
             Bucket::CardGeometry | Bucket::CardRtPositions | Bucket::CardRtStructures | Bucket::CardRtSlabs => {
-                if small { HEAP_SMALL_CHUNKED } else { HEAP }
+                match tier {
+                    VramTier::Small => HEAP_SMALL_CHUNKED,
+                    VramTier::Mid => HEAP_MID,
+                    VramTier::Large => HEAP,
+                }
             }
-            Bucket::CardRtTransient => {
-                if small { HEAP_SMALL_TRANSIENT } else { HEAP }
-            }
-            Bucket::CardPersistent => {
-                if small { HEAP_SMALL_PERSISTENT } else { HEAP_LARGE_PERSISTENT }
-            }
+            Bucket::CardRtTransient | Bucket::CardCopies => match tier {
+                VramTier::Small => HEAP_SMALL_TRANSIENT,
+                VramTier::Mid => HEAP_MID,
+                VramTier::Large => HEAP,
+            },
+            Bucket::CardPersistent => match tier {
+                VramTier::Small => HEAP_SMALL_PERSISTENT,
+                VramTier::Mid | VramTier::Large => HEAP_LARGE_PERSISTENT,
+            },
             // Placed buffers in Upload/ReadBack/Shared are capped at `MOST`
             // (32 MiB), so 32 MiB heaps avoid 128 MiB synchronous CreateHeap
             // and shared-memory churn spikes on the submit thread.
@@ -133,30 +149,49 @@ impl Bucket {
         }
     }
 
-    fn most_size(self) -> u64 {
-        let small = crate::cardmem::is_small_card();
+    fn heap_size(self) -> u64 {
+        self.heap_size_for(crate::cardmem::vram_tier())
+    }
+
+    fn most_size_for(self, tier: crate::cardmem::VramTier) -> u64 {
+        use crate::cardmem::VramTier;
         match self {
             Bucket::CardGeometry | Bucket::CardRtPositions | Bucket::CardRtStructures | Bucket::CardRtSlabs => {
-                if small { HEAP_SMALL_CHUNKED } else { MOST }
+                match tier {
+                    VramTier::Small => HEAP_SMALL_CHUNKED,
+                    VramTier::Mid | VramTier::Large => MOST,
+                }
             }
-            Bucket::CardRtTransient => {
-                if small { HEAP_SMALL_TRANSIENT } else { MOST }
-            }
-            Bucket::CardPersistent => {
-                if small { HEAP_SMALL_PERSISTENT } else { HEAP_LARGE_PERSISTENT }
-            }
+            Bucket::CardRtTransient | Bucket::CardCopies => match tier {
+                VramTier::Small => HEAP_SMALL_TRANSIENT,
+                VramTier::Mid | VramTier::Large => MOST,
+            },
+            Bucket::CardPersistent => match tier {
+                VramTier::Small => HEAP_SMALL_PERSISTENT,
+                VramTier::Mid | VramTier::Large => HEAP_LARGE_PERSISTENT,
+            },
             Bucket::Upload | Bucket::ReadBack | Bucket::Shared => MOST,
         }
     }
 
-    /// Whether one empty spare heap is kept to absorb frame-boundary churn.
+    fn most_size(self) -> u64 {
+        self.most_size_for(crate::cardmem::vram_tier())
+    }
+
+    /// Number of empty spare heaps kept to absorb frame-boundary churn.
+    /// System-RAM upload/readback buckets keep 2 spares (zero VRAM cost) to
+    /// prevent `CreateHeap`/`DestroyHeap` spikes during streaming bursts.
     /// Buckets backed by `sparse::IDLE_US` hysteresis, slab pooling, or
-    /// permanent buffers do not churn per frame and release empty heaps at once.
-    fn keep_spare(self) -> bool {
-        matches!(
-            self,
-            Bucket::CardGeometry | Bucket::CardRtTransient | Bucket::Upload | Bucket::ReadBack | Bucket::Shared
-        )
+    /// permanent buffers release empty heaps immediately.
+    const fn spare_limit(self) -> usize {
+        match self {
+            Bucket::Upload | Bucket::ReadBack => 2,
+            Bucket::CardGeometry | Bucket::CardRtTransient | Bucket::CardCopies | Bucket::Shared => 1,
+            Bucket::CardRtPositions
+            | Bucket::CardRtStructures
+            | Bucket::CardRtSlabs
+            | Bucket::CardPersistent => 0,
+        }
     }
 
     fn properties(self) -> D3D12_HEAP_PROPERTIES {
@@ -181,6 +216,7 @@ impl Bucket {
             Kind::Card => match pool {
                 crate::hostmem::Pool::Bind => Bucket::CardPersistent,
                 crate::hostmem::Pool::Geometry => Bucket::CardGeometry,
+                crate::hostmem::Pool::Copies => Bucket::CardCopies,
                 crate::hostmem::Pool::RayTracing
                     if state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE =>
                 {
@@ -198,6 +234,7 @@ impl Bucket {
             Kind::Shared => Bucket::Shared,
             Kind::Card => match pool {
                 crate::hostmem::Pool::Geometry => Bucket::CardGeometry,
+                crate::hostmem::Pool::Copies => Bucket::CardCopies,
                 crate::hostmem::Pool::RayTracing => {
                     if len >= (1 << 20) { Bucket::CardRtPositions } else { Bucket::CardRtStructures }
                 }
@@ -507,9 +544,16 @@ fn put_back(bucket: Bucket, heap: usize, at: u64, len: u64) {
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
         let empty = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
+        let spare_limit = bucket.spare_limit();
         let should_release = empty
-            && (!bucket.keep_spare()
-                || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)));
+            && (spare_limit == 0
+                || pool
+                    .heaps
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
+                    .count()
+                    >= spare_limit);
         if should_release {
             pool.heaps[heap].take()
         } else {
@@ -955,5 +999,52 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
+    }
+
+    #[test]
+    fn uploaded_copies_are_isolated_from_transient_rt_heaps() {
+        assert_eq!(
+            Bucket::for_buffer(
+                Kind::Card,
+                crate::hostmem::Pool::Copies,
+                D3D12_RESOURCE_STATE_COMMON,
+                STEP,
+            ),
+            Bucket::CardCopies,
+        );
+        assert_eq!(
+            Bucket::for_buffer(
+                Kind::Card,
+                crate::hostmem::Pool::RayTracing,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                STEP,
+            ),
+            Bucket::CardRtTransient,
+        );
+        assert_ne!(Bucket::CardCopies, Bucket::CardRtTransient);
+    }
+
+    #[test]
+    fn mid_vram_tier_uses_32_mib_card_heaps_without_shrinking_max_piece() {
+        use crate::cardmem::VramTier;
+        for b in [
+            Bucket::CardGeometry,
+            Bucket::CardCopies,
+            Bucket::CardRtPositions,
+            Bucket::CardRtStructures,
+            Bucket::CardRtSlabs,
+            Bucket::CardRtTransient,
+        ] {
+            assert_eq!(b.heap_size_for(VramTier::Mid), HEAP_MID, "{b:?}");
+            assert_eq!(b.most_size_for(VramTier::Mid), MOST, "{b:?}");
+            assert_eq!(b.heap_size_for(VramTier::Large), HEAP, "{b:?}");
+            assert_eq!(b.most_size_for(VramTier::Large), MOST, "{b:?}");
+        }
+        assert_eq!(Bucket::CardCopies.heap_size_for(VramTier::Small), HEAP_SMALL_TRANSIENT);
+        assert_eq!(Bucket::CardPersistent.heap_size_for(VramTier::Mid), HEAP_LARGE_PERSISTENT);
+        assert_eq!(Bucket::Upload.spare_limit(), 2);
+        assert_eq!(Bucket::ReadBack.spare_limit(), 2);
+        assert_eq!(Bucket::CardCopies.spare_limit(), 1);
+        assert_eq!(Bucket::CardRtStructures.spare_limit(), 0);
     }
 }

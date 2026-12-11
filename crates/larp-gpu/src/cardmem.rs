@@ -43,7 +43,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -180,6 +180,7 @@ fn look() -> (Option<Figures>, u64) {
             system,
             used,
         };
+        VRAM_TIER.store(tier_for_budget(f.budget) as u8, Relaxed);
         crate::perflog::note_vram(f.used, f.target(), f.budget, shared);
         f
     });
@@ -449,9 +450,48 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
-/// Whether the card's budget is below [`SHARE_UNDER`] (e.g. an 8 GB GPU).
-pub(crate) fn is_small_card() -> bool {
-    figures().is_some_and(|f| f.budget < SHARE_UNDER)
+/// Coarse VRAM tier used by placed-buffer heap sizing (`crate::heaps`).
+/// Cached atomically on every [`look`] update so hot-path allocations never
+/// take [`LOOK`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum VramTier {
+    /// Budget under 10 GiB (6-8 GB cards).
+    Small = 0,
+    /// Budget 10..14 GiB (12 GB cards such as RTX 5070 / 4070 / 4070 Ti / 3080 12 GB).
+    Mid = 1,
+    /// Budget 14 GiB and above (16-32 GB cards).
+    Large = 2,
+}
+
+/// Budget ceiling for [`VramTier::Mid`]: a 12 GB GPU reports ~10.6-11.2 GiB
+/// WDDM budget, while a 16 GB GPU reports ~14.8-15.2 GiB.
+const MID_UNDER: u64 = 14 << 30;
+
+const TIER_UNINIT: u8 = u8::MAX;
+static VRAM_TIER: AtomicU8 = AtomicU8::new(TIER_UNINIT);
+
+#[inline]
+pub(crate) const fn tier_for_budget(budget: u64) -> VramTier {
+    if budget < SHARE_UNDER {
+        VramTier::Small
+    } else if budget < MID_UNDER {
+        VramTier::Mid
+    } else {
+        VramTier::Large
+    }
+}
+
+/// Lock-free VRAM tier of the active GPU, defaulting to [`VramTier::Large`]
+/// before the host device reports memory figures.
+#[inline]
+pub(crate) fn vram_tier() -> VramTier {
+    match VRAM_TIER.load(Relaxed) {
+        0 => VramTier::Small,
+        1 => VramTier::Mid,
+        2 => VramTier::Large,
+        _ => figures().map_or(VramTier::Large, |f| tier_for_budget(f.budget)),
+    }
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -757,5 +797,19 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn vram_tier_classifies_small_mid_and_large_budgets() {
+        assert_eq!(tier_for_budget(7100 << 20), VramTier::Small);
+        assert_eq!(tier_for_budget((10 << 30) - 1), VramTier::Small);
+        // 12 GB GPUs report ~10.6-11.2 GiB WDDM budget -> Mid tier.
+        assert_eq!(tier_for_budget(10 << 30), VramTier::Mid);
+        assert_eq!(tier_for_budget(11055 << 20), VramTier::Mid);
+        assert_eq!(tier_for_budget((14 << 30) - 1), VramTier::Mid);
+        // 16 GB+ GPUs report ~14.8+ GiB WDDM budget -> Large tier.
+        assert_eq!(tier_for_budget(14 << 30), VramTier::Large);
+        assert_eq!(tier_for_budget(15360 << 20), VramTier::Large);
+        assert_eq!(tier_for_budget(23000 << 20), VramTier::Large);
     }
 }
