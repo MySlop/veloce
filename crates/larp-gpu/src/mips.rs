@@ -730,6 +730,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    crate::perflog::note_mip_upload(1, len);
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {

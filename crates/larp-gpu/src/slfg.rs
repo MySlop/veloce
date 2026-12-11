@@ -898,6 +898,8 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    /// The depth without the wires of a frame's meshes (`crate::fgwires`).
+    meshes: crate::fgwires::Apart,
 }
 
 impl State {
@@ -1112,6 +1114,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    let mut bare = None;
     let tagged = inputs.as_ref().is_some_and(|f| {
         // The tags name copies that a title compute list may have
         // written; Streamline's present is not ordered by title waits.
@@ -1119,6 +1122,18 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             && let Some(host) = crate::host::host()
         {
             host.order_frame_generation();
+        }
+        // With `LARP_FG_WIRES` on, frame generation is given a depth without the
+        // wires of the frame's meshes (`crate::fgwires`): written by a list of
+        // ours sent here, on the queue of the present, behind the lists that
+        // wrote the copy it reads.
+        if crate::fgwires::wanted() != crate::fgwires::Wanted::Nothing
+            && let Some(host) = crate::host::host()
+        {
+            bare = state.meshes.depth_for(&host.device, &f.guides(), |list, fence, value| match host.run_own(list, fence, value) {
+                crate::host::RunOwn::Signaled => Ok(()),
+                crate::host::RunOwn::NotExecuted(e) | crate::host::RunOwn::SignalFailed(e) => Err(e),
+            });
         }
         let reset = previous_sizes != sizes || state.prepare_tagged(std::time::Instant::now());
         let constants = f.constants(reset);
@@ -1128,7 +1143,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             return false;
         }
-        let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
+        let mut depth = abi::Resource::texture(bare.as_ref().map_or(&f.depth, |meshes| meshes.depth()).as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
         // Where the picture is in the back buffer: all of it, or the middle
         // with bars where the window's aspect differs (`planes::aspect_viewport`).
@@ -1178,7 +1193,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
+        state.kept.push(Box::new((f.keep, bare)));
         let keep_limit = kept_limit(buffers());
         while state.kept.len() > keep_limit {
             let old = state.kept.remove(0);

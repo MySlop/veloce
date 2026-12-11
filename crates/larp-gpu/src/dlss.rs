@@ -611,11 +611,13 @@ pub(crate) struct Params {
 /// is found at start ([`probe`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout {
+    set_u64: usize,
     set_u32: usize,
     set_i32: usize,
     set_f32: usize,
     set_d3d12: usize,
     set_pointer: usize,
+    get_u64: usize,
     get_u32: usize,
     get_i32: usize,
     get_f32: usize,
@@ -624,22 +626,26 @@ pub(crate) struct Layout {
 
 const LAYOUTS: [Layout; 2] = [
     Layout {
+        set_u64: 7,
         set_u32: 4,
         set_i32: 3,
         set_f32: 6,
         set_d3d12: 1,
         set_pointer: 0,
+        get_u64: 15,
         get_u32: 12,
         get_i32: 11,
         get_f32: 14,
         name: "overloads in reverse order",
     },
     Layout {
+        set_u64: 0,
         set_u32: 3,
         set_i32: 4,
         set_f32: 1,
         set_d3d12: 6,
         set_pointer: 7,
+        get_u64: 8,
         get_u32: 11,
         get_i32: 12,
         get_f32: 9,
@@ -659,6 +665,14 @@ impl Map {
         // SAFETY: a live map from the core; its table has 17 entries and
         // every index here is below that.
         unsafe { (*self.params).vtable.add(index).read() }
+    }
+
+    pub(crate) fn set_u64(&self, name: &std::ffi::CStr, value: u64) {
+        // SAFETY: the table's entry for this overload ([`Layout`]).
+        let f: unsafe extern "C" fn(*mut Params, *const u8, u64) =
+            unsafe { std::mem::transmute(self.slot(self.layout.set_u64)) };
+        // SAFETY: a live map and a terminated name.
+        unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
 
     pub(crate) fn set_u32(&self, name: &std::ffi::CStr, value: u32) {
@@ -899,9 +913,11 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
             return None;
         }
         let map = Map { params, layout };
+        map.set_u64(c"larp.probe.u64", 0x0123_4567_89ab_cdef);
         map.set_u32(c"larp.probe.u32", 0x1234_5678);
         map.set_f32(c"larp.probe.f32", 2.5);
-        let whole = map.get_u32(c"larp.probe.u32") == Some(0x1234_5678)
+        let whole = map.get(layout.get_u64, c"larp.probe.u64") == Some(0x0123_4567_89ab_cdef)
+            && map.get_u32(c"larp.probe.u32") == Some(0x1234_5678)
             && map.get(layout.get_f32, c"larp.probe.f32").map(|v| v as u32) == Some(2.5f32.to_bits());
         // SAFETY: a map from `allocate`.
         unsafe { destroy(params) };

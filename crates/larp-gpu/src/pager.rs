@@ -1117,6 +1117,11 @@ fn refuse(i: usize, bytes: u64) {
 /// reader takes differences (`crate::cardmem`'s streaming pressure).
 static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+/// Cumulative streamed-pool hand-outs refused since start.
+pub(crate) fn refused_total() -> u64 {
+    REFUSED_TOTAL.load(Relaxed)
+}
+
 /// The streamed pool as the streaming pressure reads it: hand-outs refused
 /// since the start, and the title's pool use and budget in bytes. `None`
 /// before the arena is open (the title's counters are not known yet).

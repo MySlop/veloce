@@ -1765,8 +1765,10 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         }
         Span(id, true)
     };
+    let wait_us = started.elapsed().as_micros() as u64;
     REMAPS[0].fetch_add(1, Relaxed);
-    REMAPS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    REMAPS[1].fetch_add(wait_us, Relaxed);
+    crate::perflog::note_remap(wait_us);
     Remapping {
         _held: held,
         since: std::time::Instant::now(),

@@ -735,6 +735,11 @@ static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64::new(0) }; C_PREBUILD_ZERO + Refusal::ALL.len()];
 
+/// Cumulative RT acceleration-structure builds and rehydrates since start.
+pub(crate) fn perf_counts() -> (u64, u64) {
+    (C[C_BUILDS].load(Ordering::Relaxed), C[C_REHYDRATES].load(Ordering::Relaxed))
+}
+
 /// Per program of the site table (`larp_shader::emit::sites::program`): its structure
 /// views bound to a host top level, to the empty one, its dispatches dropped before the host
 /// side was ready, and its dispatches bound with its walks.

@@ -174,10 +174,14 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    l.figures = host.video_memory().map(|[system, used, _, shared]| {
+        let f = Figures {
+            budget: if asked == 0 { system } else { system.min(asked) },
+            system,
+            used,
+        };
+        crate::perflog::note_vram(f.used, f.target(), f.budget, shared);
+        f
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);

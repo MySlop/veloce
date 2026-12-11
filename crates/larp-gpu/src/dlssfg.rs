@@ -928,6 +928,9 @@ static COPIES: Mutex<CopyPool> = Mutex::new(CopyPool { pairs: Vec::new() });
 /// Monotonic, unlike the reporting counter in `crate::slfg`: advanced before
 /// every Streamline present, including one without inputs.
 static STREAMLINE_PRESENT: AtomicU64 = AtomicU64::new(0);
+/// Monotonic rendered-frame identifier for NGX `DLSSG.BackbufferFrameID`.
+/// Advances on every title present (even when FG is off or steps aside).
+static BACKBUFFER_FRAME_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -1584,10 +1587,12 @@ struct Presenting {
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
+    /// The wire meshes' textures (`crate::fgwires`), once a frame of DLSS's generation wanted them.
+    wires: Option<Arc<crate::fgwires::Context>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
-    retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    retiring: RetireQueue,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
@@ -1772,6 +1777,60 @@ unsafe impl Sync for NgxFeature {}
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
+/// Holds retired resources/leases whose GPU completion was unconfirmed or timed
+/// out during frame-generation teardown so their slots stay pinned until exit.
+static UNCONFIRMED_RETIRED: Mutex<Vec<Box<dyn std::any::Any + Send>>> = Mutex::new(Vec::new());
+
+/// Outcome of submitting one of `Presenting`'s own command lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunOutcome {
+    /// Executed on the graphics queue and signaled the fence at `self.sent`.
+    Signaled,
+    /// Failed before `ExecuteCommandLists` (nothing was queued on the GPU).
+    NotExecuted,
+    /// `ExecuteCommandLists` ran, but `Signal` failed: GPU completion is unconfirmed.
+    Unconfirmed,
+}
+
+/// Tracks objects kept alive until `Presenting`'s fence reaches their stamp.
+struct RetireQueue {
+    entries: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+}
+
+impl RetireQueue {
+    const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn push(&mut self, value: u64, item: Box<dyn std::any::Any + Send>) {
+        self.entries.push((value, item));
+    }
+
+    fn push_for(&mut self, sent: u64, outcome: RunOutcome, item: Box<dyn std::any::Any + Send>) {
+        match outcome {
+            RunOutcome::Signaled => self.entries.push((sent, item)),
+            RunOutcome::NotExecuted => drop(item),
+            // Pin until device removal (GetCompletedValue() == u64::MAX).
+            RunOutcome::Unconfirmed => self.entries.push((u64::MAX, item)),
+        }
+    }
+
+    fn reclaim(&mut self, completed: u64) {
+        self.entries.retain(|(value, _)| *value > completed);
+    }
+
+    fn drain_or_retain(
+        &mut self,
+        completed: u64,
+        retained: &mut Vec<Box<dyn std::any::Any + Send>>,
+    ) -> usize {
+        self.reclaim(completed);
+        let kept = self.entries.len();
+        retained.extend(self.entries.drain(..).map(|(_, item)| item));
+        kept
+    }
+}
+
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
@@ -1787,8 +1846,9 @@ impl Presenting {
             lists: Vec::new(),
             pictures: None,
             feature: None,
+            wires: None,
             refused: None,
-            retiring: Vec::new(),
+            retiring: RetireQueue::new(),
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
@@ -1825,10 +1885,10 @@ impl Presenting {
         host: &Host,
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
-    ) -> bool {
+    ) -> RunOutcome {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        self.retiring.reclaim(finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
@@ -1856,7 +1916,7 @@ impl Presenting {
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "frame generation: no host list");
-                        return false;
+                        return RunOutcome::NotExecuted;
                     }
                 }
             }
@@ -1864,34 +1924,50 @@ impl Presenting {
         let own = &mut self.lists[index];
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
-        let ran = unsafe {
-            (|| -> windows::core::Result<()> {
+        let outcome = unsafe {
+            let prep = (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
-            })()
+                Ok(())
+            })();
+            match prep {
+                Ok(()) => host.run_own(&own.list, &self.fence, self.sent + 1),
+                Err(e) => crate::host::RunOwn::NotExecuted(e),
+            }
         };
-        match ran {
-            Ok(()) => {
+        match outcome {
+            crate::host::RunOwn::Signaled => {
                 self.sent += 1;
                 own.sent = self.sent;
-                true
+                RunOutcome::Signaled
             }
-            Err(e) => {
+            crate::host::RunOwn::NotExecuted(e) => {
                 own.zones.not_sent();
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
-                false
+                RunOutcome::NotExecuted
+            }
+            crate::host::RunOwn::SignalFailed(e) => {
+                own.sent = u64::MAX;
+                own.zones.not_sent();
+                tracing::warn!(error = %e, "frame generation: a list of ours ran without signaling its fence");
+                RunOutcome::Unconfirmed
             }
         }
     }
 
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
-        self.retiring.push((self.sent, thing));
+        self.retiring.push(self.sent, thing);
+    }
+
+    /// Keeps `thing` according to `outcome`: until `self.sent` if signaled,
+    /// dropped immediately if never queued, or pinned if fence signaling failed.
+    fn retire_for(&mut self, outcome: RunOutcome, thing: Box<dyn std::any::Any + Send>) {
+        self.retiring.push_for(self.sent, outcome, thing);
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
@@ -1954,13 +2030,13 @@ impl Presenting {
             }
         });
         if let Some(panel) = panel {
-            // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
+            // Until that list has run (or pinned if unconfirmed, dropped if never queued).
+            self.retire_for(ran, Box::new(panel));
         }
         if let Some(res) = trainer_res {
-            self.retire(Box::new(res));
+            self.retire_for(ran, Box::new(res));
         }
-        if ran {
+        if ran == RunOutcome::Signaled {
             self.present(host);
         }
     }
@@ -1995,12 +2071,62 @@ impl Presenting {
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
+    /// never signals), returning the final completed fence value.
+    fn wait(&self) -> u64 {
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        let mut completed = unsafe { self.fence.GetCompletedValue() };
+        while completed < self.sent && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
+            // SAFETY: our fence.
+            completed = unsafe { self.fence.GetCompletedValue() };
+        }
+        completed
+    }
+
+    /// Reclaims finished entries and pins any remaining in-flight/unconfirmed
+    /// resources/leases when the bounded drain timed out or signaling failed.
+    fn teardown(&mut self, completed: u64) {
+        let retained = self.retiring.drain_or_retain(completed, &mut held(&UNCONFIRMED_RETIRED));
+        if retained > 0 {
+            tracing::warn!(
+                retained,
+                completed,
+                sent = self.sent,
+                "frame generation: retaining {retained} retired resource hold(s) after unconfirmed or timed-out drain"
+            );
+        }
+    }
+
+    /// The wire meshes' textures (`crate::fgwires`) for a depth texture like
+    /// `depth` and pictures of this size and format; none where they are
+    /// switched off or could not be made (said once, and not tried again).
+    fn wires_for(&mut self, host: &Host, depth: &ID3D12Resource, size: [u32; 2], format: DXGI_FORMAT) -> Option<Arc<crate::fgwires::Context>> {
+        static REFUSED: AtomicBool = AtomicBool::new(false);
+        let picture = match crate::fgwires::wanted() {
+            crate::fgwires::Wanted::Nothing => return None,
+            crate::fgwires::Wanted::Depth => None,
+            crate::fgwires::Wanted::Both => Some((size, format)),
+        };
+        if REFUSED.load(Relaxed) {
+            return None;
+        }
+        if let Some(fits) = self.wires.as_ref().filter(|w| w.fits(depth, picture)) {
+            return Some(fits.clone());
+        }
+        match crate::fgwires::Context::make(&host.device, depth, picture, 1) {
+            Ok(made) => {
+                let made = Arc::new(made);
+                if let Some(old) = self.wires.replace(made.clone()) {
+                    self.retire(Box::new(old));
+                }
+                Some(made)
+            }
+            Err(why) => {
+                REFUSED.store(true, Relaxed);
+                crate::fgwires::said_failed(&why);
+                None
+            }
         }
     }
 
@@ -2143,10 +2269,14 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"Width", picture.0);
     map.set_u32(c"Height", picture.1);
+    map.set_u32(c"DLSSG.Width", picture.0);
+    map.set_u32(c"DLSSG.Height", picture.1);
     map.set_u32(c"DLSSG.BackbufferFormat", picture.2 as u32);
     map.set_u32(c"DLSSG.InternalWidth", render[0]);
     map.set_u32(c"DLSSG.InternalHeight", render[1]);
     map.set_u32(c"DLSSG.DynamicResolution", 0);
+    map.set_u32(c"DLSSG.UserInterfaceRecompositionEnabled", 0);
+    map.set_u32(c"DLSSG.LiteCandidateBlendingEnabled", 0);
     crate::mfg::try_unlock_loaded_providers();
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
@@ -2187,24 +2317,45 @@ fn refused_at_any_size(result: u32) -> bool {
     matches!(result, 0xBAD0_0001 | 0xBAD0_0004)
 }
 
+/// Checks whether a captured hudless texture matches the kept picture's size
+/// and format so NGX / fgwires do not receive mismatched inputs.
+fn hudless_fit<'a>(hudless: Option<&'a ID3D12Resource>, kept: &ID3D12Resource) -> Option<&'a ID3D12Resource> {
+    hudless.filter(|h| {
+        // SAFETY: both are live D3D12 resources for this call.
+        let (a, b) = unsafe { (h.GetDesc(), kept.GetDesc()) };
+        (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+    })
+}
+
+/// NGX `DLSSG.JitterOffsetX/Y` follows `sl.dlss_g` in render-pixel units (as
+/// `DLSSG.MvecScaleX/Y` is in pixels and `ForStreamline::constants` passes
+/// `jitter_offset` in render pixels). Non-finite values are clamped to 0.
+fn ngx_jitter_offset(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
 /// What one of NGX's evaluations is told, besides its index.
 struct Evaluation<'a> {
     feature: &'a NgxFeature,
     pictures: &'a Pictures,
     inputs: &'a Inputs,
+    /// The depth it is given: the copy of the title's, or that without the
+    /// wires of its meshes (`crate::fgwires`).
+    depth: &'a ID3D12Resource,
     view: &'a View,
     clip_to_earlier: [[f32; 4]; 4],
     earlier_to_clip: [[f32; 4]; 4],
     reset: bool,
     count: u32,
+    frame_id: u64,
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
     hudless: Option<&'a ID3D12Resource>,
 }
 
-/// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
-/// code.
-fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
+/// Evaluates NGX's generated frame `index` (from 1) on `list`, into `output`
+/// (in the state of unordered access); the result code.
+fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32, output: &ID3D12Resource) -> u32 {
     let Some(ngx) = crate::dlss::ngx() else { return 0xBAD0_0000 };
     let map = Map { params: e.feature.params as *mut Params, layout: ngx.layout };
     let (inputs, view) = (e.inputs, e.view);
@@ -2212,12 +2363,14 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let from_clip = single(&view.from_clip);
     let identity = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     let [right, up, forward, at] = view.axes();
-    let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
+    let picture = [e.pictures.made_for.0, e.pictures.made_for.1];
+    let hudless_size = if e.hudless.is_some() { picture } else { [0, 0] };
+    let [jitter_x, jitter_y] = ngx_jitter_offset(inputs.jitter);
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
-    map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
+    map.set_resource(c"DLSSG.Depth", e.depth.as_raw());
     map.set_resource(
         c"DLSSG.HUDLess",
         e.hudless.map_or(std::ptr::null_mut(), |t| t.as_raw() as *mut c_void),
@@ -2225,20 +2378,19 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_resource(c"DLSSG.UI", std::ptr::null_mut());
     map.set_resource(c"DLSSG.UIAlpha", std::ptr::null_mut());
     map.set_resource(c"DLSSG.BidirectionalDistortionField", std::ptr::null_mut());
-    map.set_resource(c"DLSSG.OutputInterpolated", e.pictures.generated[index as usize - 1].as_raw());
+    map.set_resource(c"DLSSG.OutputInterpolated", output.as_raw());
     map.set_resource(c"DLSSG.OutputReal", std::ptr::null_mut());
     map.set_resource(c"DLSSG.OutputDisableInterpolation", std::ptr::null_mut());
     map.set_u32(c"DLSSG.MultiFrameCount", e.count);
     map.set_u32(c"DLSSG.MultiFrameIndex", index);
+    map.set_u64(c"DLSSG.BackbufferFrameID", e.frame_id);
     map.set_pointer(c"DLSSG.CameraViewToClip", to_clip.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToCameraView", from_clip.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToPrevClip", e.clip_to_earlier.as_ptr().cast());
     map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
-    // The upscaler's jitter is in render pixels; in clip space as the title
-    // gives it to its shaders: twice it, with y down, over the size.
-    map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
-    map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
+    map.set_f32(c"DLSSG.JitterOffsetX", jitter_x);
+    map.set_f32(c"DLSSG.JitterOffsetY", jitter_y);
     map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
     map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
@@ -2261,15 +2413,28 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
+    map.set_u32(c"DLSSG.AutomodeOverrideReset", 0);
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);
+    map.set_f32(c"DLSSG.MvecInvalidValue", f32::MAX);
     map.set_u32(c"DLSSG.MvecDilated", 0);
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
+    map.set_u32(c"DLSSG.BidirectionalDistortionFieldLowPrecision.IsLowPrecision", 0);
+    map.set_f32(c"DLSSG.BidirectionalDistortionFieldLowPrecision.Bias", 0.0);
+    map.set_f32(c"DLSSG.BidirectionalDistortionFieldLowPrecision.Scale", 0.0);
+    map.set_f32(c"DLSSG.MinRelativeLinearDepthObjectSeparation", 40.0);
     // The title's textures may be larger than the part a frame uses.
     for (base, size, used) in [
         ([c"DLSSG.MVecsSubrectBaseX", c"DLSSG.MVecsSubrectBaseY"], [c"DLSSG.MVecsSubrectWidth", c"DLSSG.MVecsSubrectHeight"], inputs.vectors_size),
         ([c"DLSSG.DepthSubrectBaseX", c"DLSSG.DepthSubrectBaseY"], [c"DLSSG.DepthSubrectWidth", c"DLSSG.DepthSubrectHeight"], inputs.render),
+        ([c"DLSSG.HUDLessSubrectBaseX", c"DLSSG.HUDLessSubrectBaseY"], [c"DLSSG.HUDLessSubrectWidth", c"DLSSG.HUDLessSubrectHeight"], hudless_size),
+        ([c"DLSSG.UISubrectBaseX", c"DLSSG.UISubrectBaseY"], [c"DLSSG.UISubrectWidth", c"DLSSG.UISubrectHeight"], [0, 0]),
+        ([c"DLSSG.UIAlphaSubrectBaseX", c"DLSSG.UIAlphaSubrectBaseY"], [c"DLSSG.UIAlphaSubrectWidth", c"DLSSG.UIAlphaSubrectHeight"], [0, 0]),
+        ([c"DLSSG.BidirectionalDistortionFieldSubrectBaseX", c"DLSSG.BidirectionalDistortionFieldSubrectBaseY"], [c"DLSSG.BidirectionalDistortionFieldSubrectWidth", c"DLSSG.BidirectionalDistortionFieldSubrectHeight"], [0, 0]),
+        ([c"DLSSG.InputBackbufferSubrectBaseX", c"DLSSG.InputBackbufferSubrectBaseY"], [c"DLSSG.InputBackbufferSubrectWidth", c"DLSSG.InputBackbufferSubrectHeight"], picture),
+        ([c"DLSSG.OutputInterpolatedSubrectBaseX", c"DLSSG.OutputInterpolatedSubrectBaseY"], [c"DLSSG.OutputInterpolatedSubrectWidth", c"DLSSG.OutputInterpolatedSubrectHeight"], picture),
+        ([c"DLSSG.OutputRealSubrectBaseX", c"DLSSG.OutputRealSubrectBaseY"], [c"DLSSG.OutputRealSubrectWidth", c"DLSSG.OutputRealSubrectHeight"], [0, 0]),
     ] {
         map.set_u32(base[0], 0);
         map.set_u32(base[1], 0);
@@ -2520,8 +2685,9 @@ fn switch(
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
-            p.wait();
+            let completed = p.wait();
             p.land();
+            p.teardown(completed);
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -2581,6 +2747,7 @@ pub(crate) fn present(
     // since its last present, if any, is it (`crate::hudless`). Consumed
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
+    let frame_id = BACKBUFFER_FRAME_ID.fetch_add(1, Relaxed) + 1;
     let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
@@ -2689,6 +2856,9 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // DLSS's generation is given a depth without the wires of the frame's
+    // meshes, and the wires are put back over its frames (`crate::fgwires`).
+    let wires = if generator == Generator::Dlss { p.wires_for(host, &inputs.copies.depth, size, format) } else { None };
     // Our bare list is not a title submission, so the title's value waits
     // alone do not put its compute copies before this read.
     if !single_input_copy() {
@@ -2735,7 +2905,7 @@ pub(crate) fn present(
                 // (ours, a copy's destination at rest).
                 if let Some(hudless) = &hudless {
                     list.ResourceBarrier(&[transition(
-                        hudless,
+                        &hudless.texture,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
@@ -2743,23 +2913,58 @@ pub(crate) fn present(
                 zones.mark(list, feature.made_for.generator.card_name());
                 match &feature.of {
                     Of::Ngx(ngx) => {
+                        let guides = crate::fgwires::Guides {
+                            depth: &inputs.copies.depth,
+                            vectors: &inputs.copies.vectors,
+                            render: inputs.render,
+                            vectors_size: inputs.vectors_size,
+                            vectors_scale: inputs.vectors_scale,
+                            planes: inputs.planes,
+                            depth_inverted: inputs.depth_inverted,
+                        };
+                        // The frame's meshes: none where the passes are not
+                        // recorded, and the generation is as it was.
+                        let meshes = wires.as_deref().filter(|w| {
+                            w.prepare(&host.device, list, &guides).map_err(|why| crate::fgwires::said_failed(&why)).is_ok()
+                        });
+                        // The picture without the interface, validated against
+                        // `pictures.kept` so NGX and `fgwires` never see a size
+                        // or format mismatch.
+                        let bare = hudless_fit(hudless.as_ref().map(|h| &h.texture), &pictures.kept);
+                        let redrawn = meshes.filter(|w| w.begin(reset));
                         let evaluation = Evaluation {
                             feature: ngx,
                             pictures: &pictures,
                             inputs: &inputs,
+                            depth: meshes.map_or(&inputs.copies.depth, |w| w.depth()),
                             view: &view,
                             clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            frame_id,
+                            hudless: bare,
                         };
                         for index in 1..=each {
-                            let result = evaluate(list, &evaluation, index);
+                            let output = &pictures.generated[index as usize - 1];
+                            // With the wires redrawn NGX writes the picture, or
+                            // a texture of the passes' the redraw writes it from.
+                            let through = redrawn.and_then(|w| Some((w, w.open(list, output)?)));
+                            let result = evaluate(list, &evaluation, index, through.map_or(output, |(_, made)| made));
+                            if let Some((w, made)) = through {
+                                w.close(list, made);
+                            }
                             if !succeeded(result) {
                                 failure = Some(evaluation_failure(result));
                                 break;
                             }
+                            if let Some((w, _)) = through {
+                                let time = crate::fgwires::time_of(index, each);
+                                w.redraw(&host.device, list, &guides, time, bare.unwrap_or(&pictures.kept), bare.map(|_| &pictures.kept), output);
+                            }
+                        }
+                        if let Some(w) = meshes {
+                            w.keep(list, bare.unwrap_or(&pictures.kept));
                         }
                     }
                     Of::Fsr(context) => {
@@ -2767,7 +2972,7 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
+                        let bare = hudless.as_ref().map(|h| &h.texture).filter(|h| {
                             context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
                                 let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
@@ -2793,7 +2998,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_ref().map(|h| &h.texture),
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
@@ -2831,7 +3036,7 @@ pub(crate) fn present(
                 list.ResourceBarrier(&to_show);
                 if let Some(hudless) = &hudless {
                     list.ResourceBarrier(&[transition(
-                        hudless,
+                        &hudless.texture,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
@@ -2840,13 +3045,17 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
-    if ran {
+    if ran == RunOutcome::Signaled {
         // The title's next compute list may take this pair only after the
         // generation list's read, not merely after it was recorded here.
         inputs.lease.native(&p.fence, p.sent);
     }
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    let unconfirmed_lease = (ran == RunOutcome::Unconfirmed).then_some(inputs.lease);
+    // What the list names, until it has run (or pinned if fence signaling failed).
+    p.retire_for(
+        ran,
+        Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), wires, unconfirmed_lease)),
+    );
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2856,7 +3065,7 @@ pub(crate) fn present(
         Some(None) => p.refused = Some(wanted),
         None => {}
     }
-    if !ran {
+    if ran != RunOutcome::Signaled {
         // Nothing of ours ran: the caller's copy shows the frame.
         give_up(
             generator,
@@ -2940,7 +3149,8 @@ pub(crate) fn before_resize() {
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    let completed = p.wait();
+    p.retiring.reclaim(completed);
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -3398,6 +3608,19 @@ impl ForStreamline {
         self.camera.is_some()
     }
 
+    /// The frame's depth and motion vectors for the wire meshes' passes (`crate::fgwires`).
+    pub(crate) fn guides(&self) -> crate::fgwires::Guides<'_> {
+        crate::fgwires::Guides {
+            depth: &self.depth,
+            vectors: &self.vectors,
+            render: self.render,
+            vectors_size: self.vectors_size,
+            vectors_scale: self.vectors_scale,
+            planes: [self.projection.near, self.projection.far],
+            depth_inverted: self.depth_inverted,
+        }
+    }
+
     /// Streamline's common constants of the frame. The title's vectors
     /// include the camera's motion (`camera_motion_included`); the camera
     /// itself is the title's when there is one ([`StreamlineCameraConstants::of`]).
@@ -3688,5 +3911,72 @@ mod midframe_tests {
         assert_eq!(mid.arm_for_next_frame(200, 2), 0, "3x+ should stay on the existing pacer");
         let target = mid.arm_for_next_frame(200, 1);
         assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
+    }
+}
+
+#[cfg(test)]
+mod retire_tests {
+    use std::sync::{Arc, Weak};
+
+    use super::{RetireQueue, RunOutcome, ngx_jitter_offset};
+
+    #[test]
+    fn ngx_jitter_keeps_render_pixels_and_sanitizes_non_finite() {
+        assert_eq!(ngx_jitter_offset([0.25, -0.375]), [0.25, -0.375]);
+        assert_eq!(ngx_jitter_offset([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn unconfirmed_submission_retains_hudless_lease_until_device_removal() {
+        let mut queue = RetireQueue::new();
+
+        let not_executed = Arc::new(());
+        let not_executed_weak: Weak<()> = Arc::downgrade(&not_executed);
+        queue.push_for(1, RunOutcome::NotExecuted, Box::new(not_executed));
+        assert_eq!(not_executed_weak.strong_count(), 0);
+
+        let lease = Arc::new(());
+        let lease_weak: Weak<()> = Arc::downgrade(&lease);
+        queue.push_for(1, RunOutcome::Unconfirmed, Box::new(lease));
+        assert_eq!(lease_weak.strong_count(), 1);
+
+        // Normal fence progress (including past prior `sent = 1`) never drops an unconfirmed lease.
+        for completed in [1, 100, u64::MAX - 1] {
+            queue.reclaim(completed);
+            assert_eq!(lease_weak.strong_count(), 1, "completed={completed}");
+        }
+
+        // Device removal reports completed == u64::MAX and releases it.
+        queue.reclaim(u64::MAX);
+        assert_eq!(lease_weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn timed_out_drain_retains_hudless_lease_across_teardown() {
+        let mut retained = Vec::new();
+
+        // Timed-out drain (completed = 4 < sent = 5) retains the lease after RetireQueue drops.
+        let lease = Arc::new(());
+        let lease_weak: Weak<()> = Arc::downgrade(&lease);
+        {
+            let mut queue = RetireQueue::new();
+            queue.push_for(5, RunOutcome::Signaled, Box::new(lease));
+            assert_eq!(queue.drain_or_retain(4, &mut retained), 1);
+        }
+        assert_eq!(retained.len(), 1);
+        assert_eq!(lease_weak.strong_count(), 1);
+        retained.clear();
+        assert_eq!(lease_weak.strong_count(), 0);
+
+        // Completed drain (completed = 5) releases the lease cleanly without retaining.
+        let done_lease = Arc::new(());
+        let done_weak: Weak<()> = Arc::downgrade(&done_lease);
+        {
+            let mut queue = RetireQueue::new();
+            queue.push_for(5, RunOutcome::Signaled, Box::new(done_lease));
+            assert_eq!(queue.drain_or_retain(5, &mut retained), 0);
+        }
+        assert!(retained.is_empty());
+        assert_eq!(done_weak.strong_count(), 0);
     }
 }

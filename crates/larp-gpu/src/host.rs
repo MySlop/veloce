@@ -8095,6 +8095,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    crate::perflog::note_gpu_wait_us(why, us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -8224,6 +8225,7 @@ fn relay_hand_back(back: &[Declared]) {
             written += shadow.relay_merge(at, n, &mut now, &mut title);
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        crate::perflog::note_copy_back_bytes(written as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::compared(*from, to - from, written);
         let _ = (from, to);
@@ -8627,6 +8629,7 @@ fn hand_back(back: &[Declared]) {
     for ((shadow, from, to), found) in work.iter().zip(found) {
         let written = shadow.copy_back_with(*from, to - from, found);
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        crate::perflog::note_copy_back_bytes(written as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::compared(*from, to - from, written);
     }
@@ -10984,6 +10987,7 @@ impl Host {
             written += merged;
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        crate::perflog::note_copy_back_bytes(written as u64);
         // Sends up to `after` are of no use to any later merge; with the
         // fetch inside flights only those up to these plans' are
         // (`fallback_fetched_mark`).
@@ -11133,6 +11137,7 @@ impl Host {
             }
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        crate::perflog::note_copy_back_bytes(written as u64);
         INFLIGHT_STATS[0].fetch_add(pieces.len() as u64, Ordering::Relaxed);
         INFLIGHT_STATS[1].fetch_add(bytes, Ordering::Relaxed);
         // The next merge is of a later plan, or a fetch the old way sent now.
@@ -11205,7 +11210,9 @@ impl Host {
                 for flight in &flights {
                     release(flight);
                 }
-                COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let back_us = landing.elapsed().as_micros() as u64;
+                COPY_BACK[0].fetch_add(back_us, Ordering::Relaxed);
+                crate::perflog::note_copy_back_us(back_us);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
                 RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
             }
@@ -11403,6 +11410,7 @@ impl Host {
         }
         for (r, written) in plan.ranges.iter().zip(written) {
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        crate::perflog::note_copy_back_bytes(written as u64);
             let (from, to) = r.declared;
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
@@ -12075,14 +12083,21 @@ impl Host {
         })
     }
 
-    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> RunOwn {
+        let cmd = match list.cast() {
+            Ok(cmd) => cmd,
+            Err(e) => return RunOwn::NotExecuted(e),
+        };
         // SAFETY: a closed list, our queue and the caller's fence.
-        self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
-            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+        let signaled = self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
+            queue.ExecuteCommandLists(&[Some(cmd)]);
             queue.Signal(fence, value)
-        })?;
+        });
         self.card_sent(crate::queues::GRAPHICS);
-        Ok(())
+        match signaled {
+            Ok(()) => RunOwn::Signaled,
+            Err(e) => RunOwn::SignalFailed(e),
+        }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -12694,7 +12709,9 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+            crate::perflog::note_prep_us(prep_us);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -12836,8 +12853,12 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        let prep_us = (prepared - started).as_micros() as u64;
+        let gpu_us = gpu.as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+        SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
+        crate::perflog::note_prep_us(prep_us);
+        crate::perflog::note_gpu_wait_us(WHY_SYNC, gpu_us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -12899,7 +12920,9 @@ impl Host {
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
-        COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let back_us = copying.elapsed().as_micros() as u64;
+        COPY_BACK[0].fetch_add(back_us, Ordering::Relaxed);
+        crate::perflog::note_copy_back_us(back_us);
         for list in runs {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
@@ -13166,6 +13189,35 @@ impl Host {
     }
 }
 
+/// Outcome of [`Host::run_own`], distinguishing failures before GPU queue
+/// submission from an executed submission whose fence signal failed.
+pub(crate) enum RunOwn {
+    /// Executed on the graphics queue and signaled the fence.
+    Signaled,
+    /// Failed before `ExecuteCommandLists` (nothing was queued on the GPU).
+    NotExecuted(windows::core::Error),
+    /// `ExecuteCommandLists` ran on the graphics queue, but `Signal` failed:
+    /// GPU completion is unconfirmed by the fence.
+    SignalFailed(windows::core::Error),
+}
+
+#[cfg(test)]
+impl RunOwn {
+    pub(crate) fn unwrap(self) {
+        match self {
+            Self::Signaled => {}
+            Self::NotExecuted(e) => panic!("run_own failed before execution: {e}"),
+            Self::SignalFailed(e) => panic!("run_own executed but failed to signal: {e}"),
+        }
+    }
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        crate::hudless::cancel(self.take_hudless());
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -13380,7 +13432,7 @@ impl HostList {
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
-        self.hudless.store(0, Ordering::Relaxed);
+        crate::hudless::cancel(self.take_hudless());
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -14978,8 +15030,11 @@ impl HostList {
                     continue;
                 }
             };
-            PREPARING[0].fetch_add(since().saturating_sub(flushed), Ordering::Relaxed);
+            let copy_ns = since().saturating_sub(flushed);
+            PREPARING[0].fetch_add(copy_ns, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::perflog::note_copy_ns(copy_ns);
+            crate::perflog::note_copy_bytes(copied as u64);
         }
         had_deferred
     }
@@ -15105,7 +15160,9 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
+        let copy_ns = Self::update(gathered);
+        PREPARING[0].fetch_add(copy_ns, Ordering::Relaxed);
+        crate::perflog::note_copy_ns(copy_ns);
     }
 
     /// Brings what was gathered for a copy up to date, timed. Returns the
@@ -15138,6 +15195,7 @@ impl Batch {
             crate::copystat::range(*from, to - from, us, 0);
             took_ns += took.as_nanos() as u64;
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::perflog::note_copy_bytes(copied as u64);
         }
         if !gathered.exact.is_empty() {
             let started = std::time::Instant::now();
@@ -15155,6 +15213,7 @@ impl Batch {
             }
             took_ns += took.as_nanos() as u64;
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            crate::perflog::note_copy_bytes(copied as u64);
         }
         took_ns
     }
@@ -15185,7 +15244,9 @@ impl Batch {
                 .map(|r| (r.from, r.to))
                 .collect();
             crate::watch::ask_ahead(&ranges);
-            PREPARING[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ask_ns = started.elapsed().as_nanos() as u64;
+            PREPARING[0].fetch_add(ask_ns, Ordering::Relaxed);
+            crate::perflog::note_copy_ns(ask_ns);
         }
         if self.refreshes.len() >= WIDE_FROM {
             // Each copy on its own, several at a time: a copy's refresh
@@ -15226,10 +15287,14 @@ impl Batch {
             {
                 WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
             }
-            count_wide_wall(&PREPARING[0], started.elapsed().as_nanos() as u64);
+            let wide_ns = started.elapsed().as_nanos() as u64;
+            count_wide_wall(&PREPARING[0], wide_ns);
+            crate::perflog::note_copy_ns(wide_ns);
         } else {
             for gathered in self.refreshes.drain(..) {
-                PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
+                let copy_ns = Self::update(gathered);
+                PREPARING[0].fetch_add(copy_ns, Ordering::Relaxed);
+                crate::perflog::note_copy_ns(copy_ns);
             }
         }
         if ahead {
@@ -16369,6 +16434,7 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::perflog::on_frame(now);
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
             return;

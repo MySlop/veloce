@@ -206,15 +206,17 @@ pub fn run(
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
     larp_hle::modules::xmem::reserve_low4g_cushion();
-    // Release DualSense adaptive triggers and stop pad rumble if `run` returns
-    // normally or unwinds after startup.
+    // Release DualSense adaptive triggers, stop pad rumble, and flush perflog
+    // if `run` returns normally or unwinds after startup.
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
+            larp_gpu::perflog::shutdown();
             larp_hle::modules::gameinput::shutdown();
         }
     }
     let _pad_release = PadReleaseGuard;
+    larp_gpu::perflog::init(option_env!("LARP_COMMIT_BUILT").unwrap_or("unknown"));
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
@@ -287,6 +289,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::ultimate_edition(&hash, image.base(), image.info().size_of_image as usize);
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
