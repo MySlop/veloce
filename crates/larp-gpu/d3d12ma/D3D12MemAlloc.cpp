@@ -6279,6 +6279,7 @@ public:
     void CalculateStatistics(TotalStatistics& outStats, DetailedStatistics outCustomHeaps[2] = NULL);
 
     void GetBudget(Budget* outLocalBudget, Budget* outNonLocalBudget);
+    void GetBudgetStatistics(Statistics* outLocalStats, Statistics* outNonLocalStats) const;
     void GetBudgetForHeapProperties(Budget& outBudget, const D3D12_HEAP_PROPERTIES& heapProps);
 
     void BuildStatsString(WCHAR** ppStatsString, BOOL detailedMap);
@@ -7215,6 +7216,14 @@ void AllocatorPimpl::CalculateStatistics(TotalStatistics& outStats, DetailedStat
         outStats.HeapType[0].UnusedRangeCount + outStats.HeapType[1].UnusedRangeCount +
         outStats.HeapType[2].UnusedRangeCount + outStats.HeapType[3].UnusedRangeCount +
         outStats.HeapType[4].UnusedRangeCount);
+}
+
+void AllocatorPimpl::GetBudgetStatistics(Statistics* outLocalStats, Statistics* outNonLocalStats) const
+{
+    if (outLocalStats)
+        m_Budget.GetStatistics(*outLocalStats, DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY);
+    if (outNonLocalStats)
+        m_Budget.GetStatistics(*outNonLocalStats, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL_COPY);
 }
 
 void AllocatorPimpl::GetBudget(Budget* outLocalBudget, Budget* outNonLocalBudget)
@@ -8920,14 +8929,15 @@ HRESULT BlockVector::AllocatePage(
         return E_OUTOFMEMORY;
     }
 
-        UINT64 freeMemory = UINT64_MAX;
+    const bool canExceedFreeMemory = (allocDesc.Flags & ALLOCATION_FLAG_WITHIN_BUDGET) == 0;
+
+    UINT64 freeMemory = UINT64_MAX;
+    if (!canExceedFreeMemory)
     {
         Budget budget = {};
         m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
         freeMemory = (budget.UsageBytes < budget.BudgetBytes) ? (budget.BudgetBytes - budget.UsageBytes) : 0;
     }
-
-    const bool canExceedFreeMemory = (allocDesc.Flags & ALLOCATION_FLAG_WITHIN_BUDGET) == 0;
 
     const bool canCreateNewBlock =
         ((allocDesc.Flags & ALLOCATION_FLAG_NEVER_ALLOCATE) == 0) &&
@@ -10497,6 +10507,16 @@ void Allocator::GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget)
     }
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->GetBudget(pLocalBudget, pNonLocalBudget);
+}
+
+void Allocator::GetBudgetStatistics(Statistics* pLocalStats, Statistics* pNonLocalStats) const
+{
+    if (pLocalStats == NULL && pNonLocalStats == NULL)
+    {
+        return;
+    }
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    m_Pimpl->GetBudgetStatistics(pLocalStats, pNonLocalStats);
 }
 
 void Allocator::CalculateStatistics(TotalStatistics* pStats)

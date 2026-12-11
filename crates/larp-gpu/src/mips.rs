@@ -529,8 +529,10 @@ pub(crate) enum Op {
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
-    /// showing the handle are made again after them.
-    Shows { handle: u64, hosted: Arc<Hosted> },
+    /// showing the handle are made again after them. `loaded` is true only for
+    /// `hand_out_loaded` handles so `Host::mips_send` skips `mips::sent` for
+    /// streamed mip handles.
+    Shows { handle: u64, hosted: Arc<Hosted>, loaded: bool },
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
@@ -731,6 +733,11 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     add(READS, 1);
     add(READ_BYTES, len);
     crate::perflog::note_mip_upload(1, len);
+    // Allocate and zero the staging buffer outside the global `MIPS` mutex so
+    // large streaming bursts (36-162 MB) do not stall dstorage workers or
+    // submission preparation while faulting/zeroing pages.
+    let memory = Memory::zeroed(len as usize);
+    let at = memory.at;
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -782,8 +789,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
-        let at = memory.at;
         m.buffers.insert(
             at as usize,
             Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
@@ -1177,7 +1182,7 @@ fn make_early(hosted: Arc<Hosted>) {
     // in stays within both.)
     let room = hosted
         .bytes_estimate()
-        .is_some_and(|bytes| crate::texevents::early_has_room(bytes, EARLY_MOST, EARLY_BYTES_MOST));
+        .is_some_and(|bytes| crate::texevents::early_has_room(bytes, EARLY_MOST, early_bytes_most()));
     if !room {
         let full = crate::texevents::early_undrained().count >= EARLY_MOST;
         add(if full { EARLY_HELD_BACK } else { EARLY_HELD_BYTES }, 1);
@@ -1197,16 +1202,23 @@ fn make_early(hosted: Arc<Hosted>) {
 }
 
 /// Textures that wait to be made early, or made early wait for their
-/// drain, at most ([`made_ahead`]): bounds what making early puts on the
-/// card ahead of the drain. The drive that streamed the city in drained
-/// about 56 a frame.
-const EARLY_MOST: u64 = 256;
+/// drain, at most ([`made_ahead`]): sized to absorb zone-transition bursts
+/// (up to ~2000-3000 textures) off the submit thread instead of falling back
+/// to synchronous `CreatePlacedResource` inside `Host::mips_send`.
+const EARLY_MOST: u64 = 2048;
 
 /// Bytes of textures made early and waiting for their drain, at most
-/// ([`made_ahead`]): what making early may put on the card ahead of the
-/// drain, whatever their sizes (the count above alone would let 256 large
-/// ones through). Under 1% of a card of 8 GB.
-const EARLY_BYTES_MOST: u64 = 64 << 20;
+/// ([`made_ahead`]): 64 MiB on `Small` (`< 10 GiB`) cards, 192 MiB on `Mid`
+/// and `Large` (`>= 10 GiB`) cards so streaming bursts stay off the submit thread.
+const EARLY_BYTES_SMALL: u64 = 64 << 20;
+const EARLY_BYTES_MOST: u64 = 192 << 20;
+
+fn early_bytes_most() -> u64 {
+    match crate::cardmem::vram_tier() {
+        crate::cardmem::VramTier::Small => EARLY_BYTES_SMALL,
+        crate::cardmem::VramTier::Mid | crate::cardmem::VramTier::Large => EARLY_BYTES_MOST,
+    }
+}
 
 /// What [`Ahead::give`] did with a thing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1658,13 +1670,17 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
-                let mut bytes = 0;
+                #[cfg(feature = "diagnostics")]
+                let mut bytes = 0u64;
                 for &level in &kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                }
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
@@ -1678,6 +1694,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
                 add(CARD_COPIES, subresources.len() as u64);
+                #[cfg(feature = "diagnostics")]
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
                     ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
@@ -1712,7 +1729,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
-    ops.push(Op::Shows { handle, hosted: hosted.clone() });
+    ops.push(Op::Shows { handle, hosted: hosted.clone(), loaded: false });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
@@ -1867,10 +1884,14 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
+        let frame = crate::frame::current();
         if self.kept.is_empty() {
+            if self.looked != Some(frame) {
+                let finished = crate::host::finished();
+                self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+            }
             return;
         }
-        let frame = crate::frame::current();
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
             return;
@@ -1890,15 +1911,13 @@ impl Store {
         self.limit = kept_limit(Some(f.target()), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
-        if asked == 0 {
-            return;
-        }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let free = heaps.saturating_sub(taken) + going;
+        let (max_drop, floor) = trim_plan(f.used, f.target(), f.reserve(), free);
+        let mut dropped = 0u64;
+        while dropped < max_drop && self.kept_bytes > floor {
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            dropped += bytes;
         }
     }
 
@@ -1951,6 +1970,58 @@ fn kept_cap() -> Option<u64> {
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
+}
+
+/// Proactive under-target trim bounds: while `used <= target`, trim gently
+/// at most 64 MiB per frame and keep a 64 MiB cache floor so transient spikes
+/// never wipe the entire kept-mip store in a few frames.
+const TRIM_GENTLE_FRAME: u64 = 64 << 20;
+const TRIM_UNDER_TARGET_FLOOR: u64 = 64 << 20;
+
+/// Returns `(max_drop_bytes, kept_floor_bytes)` for one [`Store::trim`] pass.
+/// Caps the requested free space at `reserve` so overshoot from non-streamed
+/// pools cannot turn into an unreachable ask that empties the cache every frame.
+fn trim_plan(used: u64, target: u64, reserve: u64, free_with_going: u64) -> (u64, u64) {
+    let asked = used.saturating_add(reserve).saturating_sub(target).min(reserve);
+    if asked == 0 || free_with_going >= asked {
+        return (0, 0);
+    }
+    let shortfall = asked - free_with_going;
+    if used <= target {
+        (shortfall.min(TRIM_GENTLE_FRAME), TRIM_UNDER_TARGET_FLOOR)
+    } else {
+        (shortfall, 0)
+    }
+}
+
+#[cfg(test)]
+mod trim_plan_tests {
+    use super::{TRIM_GENTLE_FRAME, TRIM_UNDER_TARGET_FLOOR, trim_plan};
+
+    #[test]
+    fn under_target_trim_is_gentle_and_preserves_floor() {
+        let target = 10_360 << 20;
+        let reserve = 256 << 20;
+        // Well below target - reserve: no trimming.
+        assert_eq!(trim_plan(9_900 << 20, target, reserve, 0), (0, 0));
+        // Near target (10,166 MiB) with 376 MiB free in texheap: asked = 62 MiB <= 376 -> 0 drop.
+        assert_eq!(trim_plan(10_166 << 20, target, reserve, 376 << 20), (0, 0));
+        // Near target (10,300 MiB) with 50 MiB free: asked = 196, shortfall = 146 -> capped at 64 MiB, floor 64 MiB.
+        assert_eq!(
+            trim_plan(10_300 << 20, target, reserve, 50 << 20),
+            (TRIM_GENTLE_FRAME, TRIM_UNDER_TARGET_FLOOR)
+        );
+    }
+
+    #[test]
+    fn over_target_trim_caps_ask_at_reserve_and_drops_floor() {
+        let target = 10_360 << 20;
+        let reserve = 256 << 20;
+        // 800 MiB over target: ask is capped at reserve (256 MiB), floor drops to 0.
+        assert_eq!(trim_plan(11_160 << 20, target, reserve, 100 << 20), (156 << 20, 0));
+        // Already have >= reserve free in texheap: no pointless eviction.
+        assert_eq!(trim_plan(11_160 << 20, target, reserve, 260 << 20), (0, 0));
+    }
 }
 
 #[cfg(test)]
@@ -2737,7 +2808,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
+            ops.push(Op::Shows { handle: 0, hosted: hosted.clone(), loaded: true });
             record.shown = Some((0, shape.clone(), hosted.clone()));
         }
         _ => premise(PLACE, || {
@@ -3420,6 +3491,7 @@ const READS: usize = 5;
 const READ_BYTES: usize = 6;
 const DETILED_BYTES: usize = 7;
 const CARD_COPIES: usize = 8;
+#[cfg(feature = "diagnostics")]
 const CARD_BYTES: usize = 9;
 const VIEWS: usize = 10;
 const VIEWS_DEVICE: usize = 11;

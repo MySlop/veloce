@@ -45,7 +45,10 @@ struct Pass {
 static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 /// A scratch buffer is reused only after every command holding it finishes.
+/// Keep up to `MAX_IDLE_SCRATCH` idle 8 MiB placed buffers to absorb burst
+/// GPU-detile waves without destroying and recreating buffers mid-burst.
 const SCRATCH_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_IDLE_SCRATCH: usize = 4;
 struct Scratch<T> {
     buffer: T,
     used: AtomicU64,
@@ -75,8 +78,15 @@ fn output_buffer_in<T: Clone>(
         if at + len <= SCRATCH_BYTES {
             arena.used.store(at + len, Ordering::Relaxed);
             let result = (arena.buffer.clone(), at, Some(arena.clone()));
-            let mut kept_idle = false;
-            pool.retain(|a| Arc::strong_count(a) > 1 || !std::mem::replace(&mut kept_idle, true));
+            let mut kept_idle = 0usize;
+            pool.retain(|a| {
+                if Arc::strong_count(a) > 1 {
+                    true
+                } else {
+                    kept_idle += 1;
+                    kept_idle <= MAX_IDLE_SCRATCH
+                }
+            });
             return Some(result);
         }
     }
@@ -85,7 +95,15 @@ fn output_buffer_in<T: Clone>(
         let chosen = arena.clone();
         chosen.used.store(len, Ordering::Relaxed);
         let result = (chosen.buffer.clone(), 0, Some(chosen.clone()));
-        pool.retain(|a| Arc::strong_count(a) > 1 || Arc::ptr_eq(a, &chosen));
+        let mut kept_idle = 0usize;
+        pool.retain(|a| {
+            if Arc::strong_count(a) > 1 || Arc::ptr_eq(a, &chosen) {
+                true
+            } else {
+                kept_idle += 1;
+                kept_idle < MAX_IDLE_SCRATCH
+            }
+        });
         return Some(result);
     }
     drop(pool);
@@ -170,8 +188,17 @@ pub(crate) fn prepare(
     }
     let host = crate::host::host()?;
     let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
-    let (output, output_at, scratch) =
-        output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size))?;
+    let (output, output_at, scratch) = output_buffer(output_bytes, |size| {
+        crate::heaps::buffer(
+            &host.device,
+            crate::heaps::Kind::Card,
+            Pool::Streamed,
+            size,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+        .or_else(|| host.uav_buffer(Pool::Streamed, size))
+    })?;
     let (raw, raw_at, data) = crate::texevents::upload_memory(source.len() as u64)?;
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };
@@ -224,10 +251,100 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
 /// The caller must provide an open graphics command list and keep `prepared`'s
 /// resources alive until the GPU finishes executing the submission.
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
+#[allow(dead_code)]
 pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
     let Some(pass) = pass() else { return };
     // SAFETY: the caller owns an open list and live resources.
     unsafe { record_with(pass, list, prepared) };
+}
+
+/// Records an entire wave of independent GPU-detile uploads with batched
+/// barriers and a single root-signature/PSO bind:
+/// 1. Deduplicated `COMMON -> UNORDERED_ACCESS` over unique scratch outputs
+/// 2. One `SetComputeRootSignature` + `SetPipelineState` + all dispatches
+/// 3. Deduplicated `UNORDERED_ACCESS -> COPY_SOURCE` over unique scratch outputs
+/// 4. All `CopyTextureRegion` copies into destination textures
+/// 5. Deduplicated `COPY_SOURCE -> COMMON` over unique scratch outputs
+///
+/// # Safety
+///
+/// `list` must be open, every destination texture must already be in
+/// `COPY_DEST`, all `Prepared` output sub-ranges in `items` must be disjoint
+/// (guaranteed by `output_buffer`), and all resources must be retained through
+/// GPU submission completion.
+pub(crate) unsafe fn record_wave(
+    list: &ID3D12GraphicsCommandList,
+    items: &[(&ID3D12Resource, u32, &Prepared)],
+) {
+    if items.is_empty() {
+        return;
+    }
+    let Some(pass) = pass() else { return };
+    use windows::core::Interface;
+    let mut unique_outputs: Vec<&ID3D12Resource> = Vec::new();
+    let mut seen_ptrs = crate::host::FastSet::default();
+    for &(_, _, prepared) in items {
+        if seen_ptrs.insert(prepared.output.as_raw() as usize) {
+            unique_outputs.push(&prepared.output);
+        }
+    }
+    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(unique_outputs.len());
+    // SAFETY: caller upholds open list, live resources, and disjoint output sub-ranges.
+    unsafe {
+        for output in &unique_outputs {
+            barriers.push(crate::host::transition(
+                output,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+        }
+        list.ResourceBarrier(&barriers);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pipeline);
+        for &(_, _, prepared) in items {
+            list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(
+                1,
+                prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
+            );
+            list.SetComputeRootUnorderedAccessView(
+                2,
+                prepared.output.GetGPUVirtualAddress() + prepared.output_at,
+            );
+            list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+        }
+        barriers.clear();
+        for output in &unique_outputs {
+            barriers.push(crate::host::transition(
+                output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ));
+        }
+        list.ResourceBarrier(&barriers);
+        for &(dest_tex, subresource, prepared) in items {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(dest_tex),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&prepared.output),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+            };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        barriers.clear();
+        for output in &unique_outputs {
+            barriers.push(crate::host::transition(
+                output,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            ));
+        }
+        list.ResourceBarrier(&barriers);
+    }
 }
 
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
@@ -292,24 +409,26 @@ mod tests {
         let make = |size| pool.try_lock().ok().map(|_| Arc::new(vec![0u8; size as usize]));
         let reserve = |size| output_buffer_in(&pool, size, make).unwrap();
         let mut holds = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..(MAX_IDLE_SCRATCH + 2) {
             holds.push(reserve(SCRATCH_BYTES).2.unwrap());
         }
-        assert_eq!(pool.lock().unwrap().len(), 3);
+        assert_eq!(pool.lock().unwrap().len(), MAX_IDLE_SCRATCH + 2);
         holds.truncate(1);
         let (_, at, reused) = reserve(512);
         assert_eq!(at, 0);
         let reused = reused.unwrap();
-        assert_eq!(pool.lock().unwrap().len(), 2);
+        assert_eq!(pool.lock().unwrap().len(), MAX_IDLE_SCRATCH + 1);
 
-        let extras: Vec<_> = (0..2).map(|_| reserve(SCRATCH_BYTES).2.unwrap()).collect();
+        let extras: Vec<_> = (0..(MAX_IDLE_SCRATCH + 2))
+            .map(|_| reserve(SCRATCH_BYTES).2.unwrap())
+            .collect();
         drop(extras);
         let (_, at, packed) = reserve(512);
         assert_eq!(at, 512);
         assert!(Arc::ptr_eq(&reused, &packed.unwrap()));
         let pool = pool.lock().unwrap();
-        assert_eq!(pool.len(), 3);
-        assert!(pool.iter().filter(|a| Arc::strong_count(a) == 1).count() <= 1);
+        assert_eq!(pool.len(), MAX_IDLE_SCRATCH + 2);
+        assert!(pool.iter().filter(|a| Arc::strong_count(a) == 1).count() <= MAX_IDLE_SCRATCH);
     }
 
     fn layout(

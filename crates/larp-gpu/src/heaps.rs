@@ -94,11 +94,11 @@ const STEP: u64 = 64 << 10;
 enum Bucket {
     /// 4 MiB streaming geometry tile chunks (`Pool::Geometry`).
     CardGeometry = 0,
-    /// 1 MiB RT triangle position pool tile chunks (`Pool::RayTracing`).
+    /// 256 KiB RT triangle position pool tile chunks (`Pool::RayTracing`).
     CardRtPositions = 1,
     /// 64 KiB RT acceleration structure tile chunks (`Pool::RayTracing`).
     CardRtStructures = 2,
-    /// 4 MiB RT prebuilt BLAS slabs (`Pool::RayTracing`, AS state, >= 1 MiB).
+    /// 1 MiB RT prebuilt BLAS slabs (`Pool::RayTracing`, AS state, > 64 KiB).
     CardRtSlabs = 3,
     /// Per-frame transient RT scratch, decoded inputs, and instance buffers.
     CardRtTransient = 4,
@@ -193,7 +193,8 @@ impl Bucket {
     /// permanent buffers release empty heaps immediately.
     const fn spare_limit(self) -> usize {
         match self {
-            Bucket::Upload | Bucket::ReadBack => 2,
+            Bucket::Upload => 4,
+            Bucket::ReadBack => 2,
             Bucket::CardGeometry | Bucket::CardRtTransient | Bucket::CardCopies | Bucket::Shared => 1,
             Bucket::CardRtPositions
             | Bucket::CardRtStructures
@@ -228,7 +229,7 @@ impl Bucket {
                 crate::hostmem::Pool::RayTracing
                     if state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE =>
                 {
-                    if len >= (1 << 20) { Bucket::CardRtSlabs } else { Bucket::CardPersistent }
+                    if len > STEP { Bucket::CardRtSlabs } else { Bucket::CardPersistent }
                 }
                 _ => Bucket::CardRtTransient,
             },
@@ -244,7 +245,7 @@ impl Bucket {
                 crate::hostmem::Pool::Geometry => Bucket::CardGeometry,
                 crate::hostmem::Pool::Copies => Bucket::CardCopies,
                 crate::hostmem::Pool::RayTracing => {
-                    if len >= (1 << 20) { Bucket::CardRtPositions } else { Bucket::CardRtStructures }
+                    if len >= (256 << 10) { Bucket::CardRtPositions } else { Bucket::CardRtStructures }
                 }
                 crate::hostmem::Pool::Bind => Bucket::CardPersistent,
                 _ => Bucket::CardRtTransient,
@@ -1052,9 +1053,36 @@ mod tests {
         assert_eq!(Bucket::CardCopies.most_size_for(VramTier::Small), MOST);
         assert_eq!(Bucket::CardRtTransient.heap_size_for(VramTier::Small), HEAP_SMALL_TRANSIENT);
         assert_eq!(Bucket::CardPersistent.heap_size_for(VramTier::Mid), HEAP_LARGE_PERSISTENT);
-        assert_eq!(Bucket::Upload.spare_limit(), 2);
+        assert_eq!(Bucket::Upload.spare_limit(), 4);
         assert_eq!(Bucket::ReadBack.spare_limit(), 2);
         assert_eq!(Bucket::CardCopies.spare_limit(), 1);
         assert_eq!(Bucket::CardRtStructures.spare_limit(), 0);
+        // 256 KiB position chunks and 512 KiB..1 MiB BLAS slabs route to their dedicated RT buckets.
+        assert_eq!(
+            Bucket::for_tiles(Kind::Card, crate::hostmem::Pool::RayTracing, 256 << 10),
+            Bucket::CardRtPositions,
+        );
+        assert_eq!(
+            Bucket::for_tiles(Kind::Card, crate::hostmem::Pool::RayTracing, STEP),
+            Bucket::CardRtStructures,
+        );
+        assert_eq!(
+            Bucket::for_buffer(
+                Kind::Card,
+                crate::hostmem::Pool::RayTracing,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                512 << 10,
+            ),
+            Bucket::CardRtSlabs,
+        );
+        assert_eq!(
+            Bucket::for_buffer(
+                Kind::Card,
+                crate::hostmem::Pool::RayTracing,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                STEP,
+            ),
+            Bucket::CardPersistent,
+        );
     }
 }

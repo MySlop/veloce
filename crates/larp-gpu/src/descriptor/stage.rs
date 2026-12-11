@@ -818,6 +818,149 @@ pub(crate) fn changed(start: u64, end: u64) {
     }
 }
 
+/// Batched version of [`changed`] for single-address point notifications
+/// (`[addr, addr + 1)`), acquiring `CHANGES`, `RANGED`, `RANGED_ENTRIES`, and
+/// `RANGED_PLACED` once per batch instead of once per address.
+pub(crate) fn changed_points(addresses: &[u64]) {
+    if addresses.is_empty() {
+        return;
+    }
+    if addresses.len() == 1 {
+        changed(addresses[0], addresses[0].saturating_add(1));
+        return;
+    }
+    let mut min_addr = u64::MAX;
+    let mut max_end = 0u64;
+    {
+        let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        for &addr in addresses {
+            let end = addr.saturating_add(1);
+            if end <= addr {
+                continue;
+            }
+            min_addr = min_addr.min(addr);
+            max_end = max_end.max(end);
+            let seq = SEQ.fetch_add(1, SeqCst) + 1;
+            if log.len() == LOG {
+                log.pop_front();
+            }
+            log.push_back((seq, addr, end));
+        }
+    }
+    if max_end <= min_addr {
+        return;
+    }
+    if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let (mut looked, mut searched) = (0u64, 0u64);
+        for &addr in addresses {
+            let end = addr.saturating_add(1);
+            if end <= addr {
+                continue;
+            }
+            let (l, s) = ranged.meeting(addr, end, |i, &generation| {
+                if let Some(e) = entry_made(i) {
+                    let key = e.key.load(Acquire);
+                    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+                        moved_now();
+                        count(N::Cleared);
+                    }
+                }
+            });
+            looked += l;
+            searched += s;
+        }
+        count_n(N::Looked, looked);
+        count_n(N::Searched, searched);
+    }
+    if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let (mut looked, mut searched) = (0u64, 0u64);
+        for &addr in addresses {
+            let end = addr.saturating_add(1);
+            if end <= addr {
+                continue;
+            }
+            let (l, s) = ranged.meeting(addr, end, |i, &generation| {
+                if let Some(e) = PLACED_TABLE.made(i) {
+                    let key = e.key.load(Acquire);
+                    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+                        moved_now();
+                        count(N::Cleared);
+                    }
+                }
+            });
+            looked += l;
+            searched += s;
+        }
+        count_n(N::LookedPlaced, looked);
+        count_n(N::Searched, searched);
+    }
+    if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let (mut looked, mut searched) = (0u64, 0u64);
+        for &addr in addresses {
+            let end = addr.saturating_add(1);
+            if end <= addr {
+                continue;
+            }
+            let (l, s) = ranged.meeting(addr, end, |_, kept| {
+                if !kept.met.swap(true, AcqRel) {
+                    moved_now();
+                    count(N::MetPlaced);
+                }
+            });
+            looked += l;
+            searched += s;
+        }
+        count_n(N::LookedPlaced, looked);
+        count_n(N::Searched, searched);
+    }
+    if FRAMED_FROM.load(SeqCst) >= max_end || FRAMED_TO.load(SeqCst) <= min_addr {
+        count_n(N::PastFrames, addresses.len() as u64);
+        return;
+    }
+    let Some(heap) = heap() else { return };
+    let mut stack_sets: [Option<Arc<FrameSet>>; 16] = [const { None }; 16];
+    let mut stack_len = 0usize;
+    let mut spill: Vec<Arc<FrameSet>> = Vec::new();
+    {
+        let open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
+        for weak in open.iter() {
+            if let Some(set) = weak.upgrade() {
+                if stack_len < stack_sets.len() {
+                    stack_sets[stack_len] = Some(set);
+                    stack_len += 1;
+                } else {
+                    spill.push(set);
+                }
+            }
+        }
+    }
+    for set in stack_sets[..stack_len].iter().flatten().chain(&spill) {
+        if !set.filter.may_meet(min_addr, max_end) {
+            count(N::SkippedFramed);
+            continue;
+        }
+        count(N::LookedSets);
+        let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
+        count_n(N::LookedFramed, inner.ranges.len() as u64);
+        for &addr in addresses {
+            let end = addr.saturating_add(1);
+            if end <= addr || !set.filter.may_meet(addr, end) {
+                continue;
+            }
+            for &(from, to, slot) in &inner.ranges {
+                if from < to
+                    && from < end
+                    && addr < to
+                    && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
+                {
+                    moved_now();
+                    count(N::Cleared);
+                }
+            }
+        }
+    }
+}
+
 /// How often a record's staged slot as [`quick`] gives it, or as [`take`]
 /// finds it by the record's words ([`SHARED`]), may have stopped being that
 /// slot: an entry's key cleared or replaced, a slot's set owner cleared, a

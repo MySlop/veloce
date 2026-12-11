@@ -1766,7 +1766,7 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+const REAPER_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     #[cfg(test)]
@@ -9847,10 +9847,10 @@ impl Host {
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
-            for handle in due {
+            for &handle in &due {
                 crate::descriptor::mirror_now(handle);
-                crate::texevents::tried(handle);
             }
+            crate::texevents::tried_batch(&due);
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
         // Last, so that a slot held on a released texture is flipped
@@ -10071,9 +10071,9 @@ impl Host {
                     steps.push(MipsStep::Copy { from: f, into: i });
                     step_ops.push(op_idx);
                 }
-                Op::Shows { handle, hosted } => {
+                Op::Shows { handle, hosted, loaded } => {
                     let _ = find(&mut seen, &mut seen_idx, hosted);
-                    shows.push((*handle, hosted.clone()));
+                    shows.push((*handle, hosted.clone(), *loaded));
                 }
             }
         }
@@ -10093,6 +10093,7 @@ impl Host {
                             );
                             list.ResourceBarrier(&d3d_barriers);
                         }
+                        let mut gpu_wave: Vec<(&ID3D12Resource, u32, &crate::detile_gpu::Prepared)> = Vec::new();
                         for &step_i in wave_step_indices {
                             match (&steps[step_i], &ops[step_ops[step_i]]) {
                                 (&MipsStep::Upload(into), Op::Upload { buffer, copies, .. }) => {
@@ -10111,26 +10112,7 @@ impl Host {
                                     }
                                 }
                                 (&MipsStep::Upload(into), Op::GpuUpload { subresource, prepared, .. }) => {
-                                    // SAFETY: the list is open and gpu_holds retains prepared resources through submission.
-                                    crate::detile_gpu::record(&list, prepared);
-                                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&seen[into].texture),
-                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
-                                    };
-                                    let from = D3D12_TEXTURE_COPY_LOCATION {
-                                        pResource: std::mem::transmute_copy(&prepared.output),
-                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
-                                    };
-                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                    // The arena can hold another mip in this list or a
-                                    // later submission; each segment starts in common.
-                                    list.ResourceBarrier(&[transition(
-                                        &prepared.output,
-                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                        D3D12_RESOURCE_STATE_COMMON,
-                                    )]);
+                                    gpu_wave.push((&seen[into].texture, *subresource, prepared));
                                 }
                                 (&MipsStep::Copy { from: f, into }, Op::Copy { subresources, .. }) => {
                                     for &(source, destination) in subresources {
@@ -10149,6 +10131,11 @@ impl Host {
                                 }
                                 _ => unreachable!(),
                             }
+                        }
+                        if !gpu_wave.is_empty() {
+                            // SAFETY: list is open, every destination texture is in COPY_DEST for this
+                            // wave, scratch outputs are disjoint, and gpu_holds retains all resources.
+                            crate::detile_gpu::record_wave(&list, &gpu_wave);
                         }
                     });
                     for (s, state) in seen.iter_mut().zip(states) {
@@ -10181,16 +10168,15 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
+        for (handle, hosted, loaded) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
+            // Only loaded handles (`hand_out_loaded`) have `r.loaded`; streamed
+            // mip handles never need `mips::sent` and avoid acquiring `MIPS`.
+            if *loaded {
+                crate::mips::sent(*handle);
+            }
         }
+        crate::texevents::handle_sent_batch(&shows);
         keep_small(number, (lease, list), Vec::new());
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
@@ -10208,7 +10194,7 @@ impl Host {
         }
         drop(seen);
         drop(ops);
-        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+        let handles: Vec<u64> = shows.into_iter().map(|(handle, _, _)| handle).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
         for slot in slots {

@@ -126,11 +126,14 @@ impl Figures {
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
-    /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] (or 128 MB on < 10 GB cards)
-    /// and [`RESERVE_MOST`].
+    /// textures of the next frames take with no heap made. On `< 14 GiB`
+    /// budgets (`Small` and `Mid`, 6-12 GB GPUs) where [`Self::target`]
+    /// already subtracts `budget / 16`, use `budget / 32` clamped to
+    /// `128..256 MiB` so double headroom does not drain the kept-mip cache
+    /// well below `target`; on `>= 14 GiB` cards keep `budget / 16` up to
+    /// [`RESERVE_MOST`].
     pub(crate) fn reserve(&self) -> u64 {
-        if self.budget < SHARE_UNDER {
+        if self.budget < MID_UNDER {
             (self.budget / 32).clamp(128 << 20, RESERVE_LEAST)
         } else {
             (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
@@ -813,5 +816,16 @@ mod tests {
         assert_eq!(tier_for_budget(14 << 30), VramTier::Large);
         assert_eq!(tier_for_budget(15360 << 20), VramTier::Large);
         assert_eq!(tier_for_budget(23000 << 20), VramTier::Large);
+    }
+
+    #[test]
+    fn mid_vram_reserve_caps_at_256_mib_without_double_headroom() {
+        let f = |budget: u64| Figures { budget, system: budget, used: 0 };
+        // 12 GB GPU (~11,050 MiB budget): target leaves 690 MiB, reserve caps at 256 MiB.
+        assert_eq!(f(11050 << 20).reserve(), RESERVE_LEAST);
+        // 6 GB GPU keeps proportional 1/32 (~163 MiB).
+        assert_eq!(f(5226 << 20).reserve() >> 20, 5226 / 32);
+        // 16 GB GPU keeps 1/16 (1024 MiB).
+        assert_eq!(f(16 << 30).reserve(), RESERVE_MOST);
     }
 }

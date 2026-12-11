@@ -904,13 +904,11 @@ impl Hosted {
     /// [`Hosted::make_early`]. `None`: the host had no memory for it.
     fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-        let host = crate::host::host()?;
-        let texture = crate::resource::placed_host_texture(&self.title)?;
-        // SAFETY: plain queries on a live resource and device.
-        let (made, bytes) = unsafe {
-            let made = texture.GetDesc();
-            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-        };
+        let (texture, bytes) = crate::resource::placed_host_texture(&self.title)?;
+        // SAFETY: plain query on a live resource (pure struct read; `bytes` was
+        // already computed by `texheap::texture` without a redundant
+        // `GetResourceAllocationInfo` call).
+        let made = unsafe { texture.GetDesc() };
         // What the footprints go by ([`footprints`]).
         let d = &self.desc;
         let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
@@ -1458,6 +1456,8 @@ impl Queue {
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
+static ARENA_MAKE: Mutex<()> = Mutex::new(());
+
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1470,6 +1470,20 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
+    // Serialize shared arena creation across concurrent dstorage workers so a
+    // full arena triggers one `make_upload(Want::Arena)` instead of a 16-way
+    // thundering herd. Own buffers (`Want::Own`) bypass this lock.
+    let _arena_guard = matches!(want, Want::Arena).then(|| ARENA_MAKE.lock().unwrap_or_else(|e| e.into_inner()));
+    if matches!(want, Want::Arena) {
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            return None;
+        }
+        if let Ok((cut, _)) = q.cut(len, None) {
+            return Some(then(q, cut));
+        }
+    }
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
@@ -1481,6 +1495,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
+    drop(_arena_guard);
     drop(spare);
     Some(r)
 }
@@ -2692,12 +2707,36 @@ pub(crate) fn record_as_made(handle: u64) {
 /// After the drain made the due slot at `handle` again: one still due was
 /// not made (no shader-visible heap has the handle: every other making
 /// ends the hold), and the hold is given up.
+#[allow(dead_code)]
 pub(crate) fn tried(handle: u64) {
     let mut held = held();
     if held.get(&handle).is_some_and(|h| h.due)
         && let Some(h) = held.remove(&handle)
     {
         HOLDING.fetch_sub(1, Relaxed);
+        h.given_up(GAVE_UP_NOT_MADE);
+    }
+}
+
+/// Batched version of [`tried`]: removes any still-due holds for `handles`
+/// under a single [`HELD`] mutex acquisition.
+pub(crate) fn tried_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    let mut dropped = Vec::new();
+    {
+        let mut held = held();
+        for &handle in handles {
+            if held.get(&handle).is_some_and(|h| h.due)
+                && let Some(h) = held.remove(&handle)
+            {
+                HOLDING.fetch_sub(1, Relaxed);
+                dropped.push(h);
+            }
+        }
+    }
+    for h in dropped {
         h.given_up(GAVE_UP_NOT_MADE);
     }
 }
@@ -2955,6 +2994,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
 /// ([`handle_shows`]), it is the entry from now on, and those that waited
 /// before it, exchanged earlier and never shown, are passed over. One
 /// that waits behind it stays, for the drain that sends it.
+#[allow(dead_code)]
 pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     let made = with_registry(|r| {
         let Some(waiting) = r.waiting.get_mut(&handle) else { return false };
@@ -2980,6 +3020,46 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
     });
     if made {
         told(handle);
+    }
+}
+
+/// Batched version of [`handle_sent`]: promotes every waiting `(handle, hosted)`
+/// entry under a single `REGISTRY` lock and notifies `descriptor::stage` once.
+pub(crate) fn handle_sent_batch(sent: &[(u64, Arc<Hosted>, bool)]) {
+    if sent.is_empty() {
+        return;
+    }
+    let mut made_handles = Vec::new();
+    let mut retired = Vec::new();
+    with_registry(|r| {
+        for (handle, hosted, _) in sent {
+            let Some(waiting) = r.waiting.get_mut(handle) else { continue };
+            let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { continue };
+            let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
+            if waiting.is_empty() {
+                r.waiting.remove(handle);
+            }
+            let Some(entry) = ahead.pop() else { continue };
+            add(HANDLE_PASSED, ahead.len() as u64);
+            for e in ahead {
+                e.hosted.leave();
+                retired.push(e);
+            }
+            let Some(shown) = r.entries.get_mut(handle) else {
+                entry.hosted.leave();
+                retired.push(entry);
+                continue;
+            };
+            let old = std::mem::replace(shown, entry);
+            old.hosted.leave();
+            retired.push(old);
+            add(HANDLE_SENT, 1);
+            made_handles.push(*handle);
+        }
+    });
+    drop(retired);
+    if !made_handles.is_empty() {
+        crate::descriptor::stage::changed_points(&made_handles);
     }
 }
 

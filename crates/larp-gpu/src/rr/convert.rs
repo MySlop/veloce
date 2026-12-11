@@ -269,17 +269,65 @@ struct Targets {
 unsafe impl Send for Targets {}
 static TARGETS: Mutex<Option<Targets>> = Mutex::new(None);
 
+/// Persistent ring of small shader-visible descriptor heaps reused across frames
+/// so Ray Reconstruction never calls `CreateDescriptorHeap` per frame.
+const HEAP_RING_LEN: usize = 6;
+
+struct HeapRing {
+    heaps: [ID3D12DescriptorHeap; HEAP_RING_LEN],
+    step: usize,
+    next: usize,
+}
+
+// SAFETY: D3D12 descriptor heaps are free-threaded; each slot is written only
+// once every `HEAP_RING_LEN` (6) frames, well after earlier GPU submissions using
+// that slot have retired.
+unsafe impl Send for HeapRing {}
+static HEAP_RING: Mutex<Option<HeapRing>> = Mutex::new(None);
+
 pub(super) fn release_targets() {
     let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let ring = HEAP_RING.lock().unwrap_or_else(|e| e.into_inner()).take();
     drop(targets);
+    drop(ring);
+}
+
+fn next_descriptor_heap(device: &ID3D12Device) -> windows::core::Result<(ID3D12DescriptorHeap, usize)> {
+    let mut guard = HEAP_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = match guard.as_mut() {
+        Some(r) => r,
+        None => {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 11,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            };
+            let mut heaps = Vec::with_capacity(HEAP_RING_LEN);
+            for _ in 0..HEAP_RING_LEN {
+                // SAFETY: plain shader-visible descriptor heap creation.
+                heaps.push(unsafe { device.CreateDescriptorHeap(&desc) }?);
+            }
+            let heaps: [ID3D12DescriptorHeap; HEAP_RING_LEN] = heaps
+                .try_into()
+                .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+            // SAFETY: plain device query.
+            let step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+            guard.insert(HeapRing { heaps, step, next: 0 })
+        }
+    };
+    let slot = ring.next;
+    ring.next = (slot + 1) % HEAP_RING_LEN;
+    Ok((ring.heaps[slot].clone(), ring.step))
 }
 
 fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let mut texture: Option<ID3D12Resource> = None;
+    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     // SAFETY: committed texture created in `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`).
     unsafe {
         device.CreateCommittedResource(
-            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            &props,
             D3D12_HEAP_FLAG_NONE,
             &D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -297,7 +345,9 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
             &mut texture,
         )?;
     }
-    texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+    let texture = texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    crate::hostmem::committed(crate::hostmem::Pool::Textures, &props, &texture);
+    Ok(texture)
 }
 
 fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 5], String> {
@@ -334,15 +384,9 @@ fn make_views(
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
     };
-    // SAFETY: creates a private shader-visible heap populated with live resources.
+    let (heap, step) = next_descriptor_heap(device)?;
+    // SAFETY: writes views into a retired slot of our private shader-visible ring heap.
     unsafe {
-        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 11,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            ..Default::default()
-        })?;
-        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
         let start = heap.GetCPUDescriptorHandleForHeapStart();
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * step };
         for (i, input) in inputs.iter().enumerate() {
@@ -500,5 +544,30 @@ mod tests {
         assert_eq!(constants([1488, 832], None, Some(HitKind::HalfResSignedMiss), true)[15], 6);
         assert_eq!(concrete_float_format(DXGI_FORMAT_R16G16B16A16_TYPELESS), DXGI_FORMAT_R16G16B16A16_FLOAT);
         assert_eq!(concrete_float_format(DXGI_FORMAT_R16G16_TYPELESS), DXGI_FORMAT_R16G16_FLOAT);
+    }
+
+    #[test]
+    fn descriptor_heap_ring_reuses_fixed_slots_without_per_frame_recreation() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::core::Interface;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let device = device.expect("device");
+        release_targets();
+        let mut first_cycle = Vec::with_capacity(HEAP_RING_LEN);
+        for _ in 0..HEAP_RING_LEN {
+            let (h, step) = next_descriptor_heap(&device).expect("ring slot");
+            assert!(step > 0);
+            first_cycle.push(h.as_raw() as usize);
+        }
+        // Second cycle must return the exact same COM heap pointers in ring order.
+        for expected in &first_cycle {
+            let (h, _) = next_descriptor_heap(&device).expect("reused ring slot");
+            assert_eq!(h.as_raw() as usize, *expected);
+        }
+        release_targets();
     }
 }

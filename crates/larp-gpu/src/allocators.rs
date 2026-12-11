@@ -36,6 +36,10 @@ pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
+/// Maximum reset allocators kept idle per thread and kind so peak-frame bursts
+/// return excess retained driver command-buffer VRAM back to WDDM.
+const MAX_IDLE_ALLOCATORS: usize = 6;
+
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
     by_kind: Mutex<[Vec<T>; 2]>,
@@ -47,7 +51,13 @@ impl<T> Home<T> {
     }
 
     fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
-        self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(item);
+        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        if by_kind[kind].len() >= MAX_IDLE_ALLOCATORS {
+            drop(by_kind);
+            drop(item);
+            return;
+        }
+        by_kind[kind].push(item);
         free_count.fetch_add(1, Relaxed);
     }
 
@@ -422,4 +432,25 @@ pub(crate) fn log(frames: f64) {
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
     );
+}
+
+#[cfg(test)]
+mod idle_cap_tests {
+    use super::*;
+
+    #[test]
+    fn home_caps_idle_allocators_and_drops_excess_outside_pool() {
+        let home: Home<usize> = Home::new();
+        let free = AtomicUsize::new(0);
+        for i in 0..(MAX_IDLE_ALLOCATORS + 5) {
+            home.push(DIRECT, i, &free);
+        }
+        assert_eq!(free.load(Relaxed), MAX_IDLE_ALLOCATORS);
+        let mut popped = Vec::new();
+        while let Some(v) = home.pop(DIRECT, &free) {
+            popped.push(v);
+        }
+        assert_eq!(popped.len(), MAX_IDLE_ALLOCATORS);
+        assert_eq!(free.load(Relaxed), 0);
+    }
 }

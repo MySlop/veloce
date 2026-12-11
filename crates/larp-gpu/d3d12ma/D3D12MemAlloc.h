@@ -1492,6 +1492,7 @@ public:
     become outdated.
     */
     void GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget);
+    void GetBudgetStatistics(Statistics* pLocalStats, Statistics* pNonLocalStats) const;
 
     /** \brief Retrieves statistics from current state of the allocator.
 

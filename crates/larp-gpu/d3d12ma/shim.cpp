@@ -393,12 +393,12 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
-// allocator's own counts; no pass over its heaps).
+// allocator's own atomic counts; no pass over its heaps and no DXGI QueryVideoMemoryInfo syscall).
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) noexcept {
-    D3D12MA::Budget own = {};
-    heaps->allocator->GetBudget(&own, nullptr);
-    *all = own.Stats.BlockBytes;
-    *taken = own.Stats.AllocationBytes;
+    D3D12MA::Statistics own = {};
+    heaps->allocator->GetBudgetStatistics(&own, nullptr);
+    *all = own.BlockBytes;
+    *taken = own.AllocationBytes;
 }
 
 // Where a texture of `larp_d3d12ma_texture`'s lies: its heap (as a number), the bytes taken in that
