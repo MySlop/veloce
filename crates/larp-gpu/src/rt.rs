@@ -242,11 +242,22 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    #[cfg(feature = "diagnostics")]
+    let (counts, counts_data) = match counts_heap_for(true) {
+        CountsHeap::CpuShared => {
+            let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?;
+            // SAFETY: the mapping of a buffer of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, COUNTS_BYTES as usize) };
+            (counts, data as usize)
+        }
+        CountsHeap::DeviceLocal => unreachable!(),
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = match counts_heap_for(false) {
+        CountsHeap::DeviceLocal => host.uav_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES)?,
+        CountsHeap::CpuShared => unreachable!(),
+    };
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -260,7 +271,7 @@ fn make_ready() -> Option<Ready> {
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data,
         copies,
     })
 }
@@ -310,6 +321,29 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+
+/// Byte size of the counts buffer (`u252`).
+const COUNTS_BYTES: u64 = (COUNTS_DWORDS as u64) * 4;
+
+/// Heap selection for `Ready::counts` (`u252`).
+///
+/// Only `diagnostics` builds read `counts_data` on the CPU (every 5 s). Non-diagnostics
+/// builds bind `counts` exclusively as a GPU root UAV, so allocating it in device-local
+/// `DEFAULT` VRAM avoids PCIe L0 atomic serialization when full-screen RT replacement
+/// shaders (6 V-buffer passes) and `INSTANCES` execute `InterlockedAdd` on `u252`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountsHeap {
+    DeviceLocal,
+    CpuShared,
+}
+
+const fn counts_heap_for(diagnostics: bool) -> CountsHeap {
+    if diagnostics {
+        CountsHeap::CpuShared
+    } else {
+        CountsHeap::DeviceLocal
+    }
+}
 
 // ---- the pool ----
 
@@ -1228,6 +1262,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
@@ -1863,6 +1898,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
@@ -2317,6 +2353,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             copy_positions.then_some(&ready.copies._pool),
         );
         let pre_barriers = pre_targets.map(uav_barrier_for);
+        l.note_rt_write();
         l.noted_barrier();
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
         // live while the list holds them.
@@ -3468,6 +3505,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
+    l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -5453,6 +5491,28 @@ mod live_parts_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+
+    #[test]
+    fn counts_buffer_uses_device_local_vram_without_diagnostics_and_covers_all_slots() {
+        use super::{
+            COUNT_DWORDS, COUNTS_BYTES, COUNTS_DWORDS, CountsHeap, POSITION_COUNTS, POSITION_COUNTS_AT,
+            counts_heap_for,
+        };
+
+        assert_eq!(counts_heap_for(false), CountsHeap::DeviceLocal);
+        assert_eq!(counts_heap_for(true), CountsHeap::CpuShared);
+        #[cfg(not(feature = "diagnostics"))]
+        assert_eq!(counts_heap_for(cfg!(feature = "diagnostics")), CountsHeap::DeviceLocal);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(counts_heap_for(cfg!(feature = "diagnostics")), CountsHeap::CpuShared);
+
+        // Buffer must cover both translated-site + instance-miss counters and the 16 replacement
+        // position counters starting at byte 34000 (RT_COUNTS_AT).
+        assert_eq!(COUNTS_BYTES, u64::from(COUNTS_DWORDS) * 4);
+        assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
+        assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
+        assert_eq!(POSITION_COUNTS_AT * 4, 34000);
     }
 
     #[test]

@@ -409,6 +409,7 @@ pub(crate) fn set(this: This, value: u64) {
         // waiter registered after the rewind.
         fence.value.store(value, Ordering::Release);
         wake_address((&raw const fence.value).cast());
+        crate::framewaits::reached(this as usize, value);
         {
             let list = waiters.as_mut().unwrap();
             if !list.is_empty() {

@@ -88,13 +88,15 @@ fn output_buffer_in<T: Clone>(
         pool.retain(|a| Arc::strong_count(a) > 1 || Arc::ptr_eq(a, &chosen));
         return Some(result);
     }
+    drop(pool);
+    let buffer = make(SCRATCH_BYTES)?;
     let arena = Arc::new(Scratch {
-        buffer: make(SCRATCH_BYTES)?,
+        buffer,
         used: AtomicU64::new(len),
     });
-    let result = (arena.buffer.clone(), 0, Some(arena.clone()));
-    pool.push(arena);
-    Some(result)
+    let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
+    pool.push(arena.clone());
+    Some((arena.buffer.clone(), 0, Some(arena)))
 }
 
 fn pass() -> Option<&'static Pass> {
@@ -119,20 +121,9 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
         crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
         crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
     ];
-    let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: params.len() as u32,
-        pParameters: params.as_ptr(),
-        ..Default::default()
-    };
+    let root = crate::host::root_signature_from_params(device, &params)?;
     // SAFETY: the descriptions and compiled bytes live through their calls.
     unsafe {
-        let mut blob = None;
-        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
-        let blob: windows::Win32::Graphics::Direct3D::ID3DBlob =
-            blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        let root = device.CreateRootSignature(0, bytes)?;
         let code = crate::host::compile(SHADER, s!("main"), s!("cs_5_1"))?;
         let pipeline = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
@@ -156,6 +147,12 @@ pub(crate) struct Prepared {
     _scratch: Option<Arc<Scratch<ID3D12Resource>>>,
     pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     params: [u32; 24],
+}
+
+impl Prepared {
+    pub(crate) fn scratch_hold(&self) -> impl Send + 'static {
+        self._scratch.clone()
+    }
 }
 
 // SAFETY: D3D12 resources are free-threaded; the source mapping is copied before publication.
@@ -221,12 +218,19 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
 
 /// Records one dispatch and leaves its output ready for CopyTextureRegion.
 /// prepare() established the pipeline and valid resource sizes first.
+///
+/// # Safety
+///
+/// The caller must provide an open graphics command list and keep `prepared`'s
+/// resources alive until the GPU finishes executing the submission.
+// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
 pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
     let Some(pass) = pass() else { return };
     // SAFETY: the caller owns an open list and live resources.
     unsafe { record_with(pass, list, prepared) };
 }
 
+// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
 unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
     // SAFETY: the list is open, the resources live through the submission, and
     // prepare established row, source, and output bounds.
@@ -285,7 +289,7 @@ mod tests {
     #[test]
     fn scratch_pool_prunes_completed_arenas() {
         let pool = Mutex::new(Vec::new());
-        let make = |size| Some(Arc::new(vec![0u8; size as usize]));
+        let make = |size| pool.try_lock().ok().map(|_| Arc::new(vec![0u8; size as usize]));
         let reserve = |size| output_buffer_in(&pool, size, make).unwrap();
         let mut holds = Vec::new();
         for _ in 0..3 {
@@ -444,6 +448,7 @@ mod tests {
                     ..Default::default()
                 };
                 let mut out = None;
+                // SAFETY: heap and resource descriptions are valid and out holds the returned COM pointer.
                 unsafe {
                     device.CreateCommittedResource(
                         &heap,
@@ -501,6 +506,7 @@ mod tests {
                     ),
                 };
                 D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: the union borrows this live COM resource through command recording.
                     pResource: unsafe { std::mem::transmute_copy(resource) },
                     Type: kind,
                     Anonymous: location,

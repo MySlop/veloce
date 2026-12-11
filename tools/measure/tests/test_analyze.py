@@ -241,6 +241,45 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIsNotNone(report)
         self.assertIn("csv_unreadable", report["flags"])
 
+    def test_gpu_is_the_adapter_larp_ran_on(self):
+        line = ("2026-12-06T12:00:01.000000Z \x1b[32m INFO\x1b[0m \x1b[2mlarp_gpu::host\x1b[0m\x1b[2m:\x1b[0m host device: "
+                "selected high-performance adapter \x1b[3madapter\x1b[0m\x1b[2m=\x1b[0mAMD Radeon RX 7600 "
+                "\x1b[3mvendor\x1b[0m\x1b[2m=\x1b[0m0x1002 \x1b[3mvram_mb\x1b[0m\x1b[2m=\x1b[0m8176\n")
+        _, report, _, _ = self.run_case(log_text=line + support.GOOD_LOG)
+        # nvidia-smi's GPU (the fake host's) is not the one larp used, so its driver is not this GPU's either.
+        self.assertEqual(report["host"]["gpu"], "AMD Radeon RX 7600")
+        self.assertIsNone(report["host"]["driver"])
+        same = line.replace("AMD Radeon RX 7600", "Test GPU")
+        _, report, _, _ = self.run_case(log_text=same + support.GOOD_LOG)
+        self.assertEqual(report["host"]["driver"], support.FAKE_HOST["driver"])
+        _, report, _, _ = self.run_case()
+        self.assertEqual(report["host"]["gpu"], "Test GPU")
+
+    def test_gpu_and_driver_come_from_larps_gpu_line(self):
+        # host.rs card_line's own test strings; larp prints this line for the device's card on every path,
+        # the default-adapter fallback (no adapter trace) included.
+        nvidia = ("gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 "
+                  "(NVIDIA 591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB\n")
+        amd = ("gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver 31.0.24033.1003, "
+               "16368 MB of its own memory, budget not given by the system\n")
+        unknown = ("gpu            Test GPU (vendor 0x10de, device 0x2d19), driver version not given by the system, "
+                   "7899 MB of its own memory, budget not given by the system\n")
+        trace = ("2026-12-06T12:00:01Z INFO larp_gpu::host: host device: selected high-performance adapter "
+                 "adapter=AMD Radeon RX 7600 vendor=0x1002 vram_mb=8176\n")
+        for log, gpu, driver in (
+            (nvidia, "NVIDIA GeForce RTX 5060 Laptop GPU", "591.44"),
+            (amd, "AMD Radeon RX 7800 XT", "31.0.24033.1003"),
+            # The line wins over the adapter trace, and an unknown driver stays unknown even when nvidia-smi
+            # on the analysis PC names the same model.
+            (trace + amd, "AMD Radeon RX 7800 XT", "31.0.24033.1003"),
+            (unknown, "Test GPU", None),
+            ("\x1b[0m" + nvidia, "NVIDIA GeForce RTX 5060 Laptop GPU", "591.44"),
+        ):
+            with self.subTest(log=log[:40]):
+                _, report, _, _ = self.run_case(log_text=log + support.GOOD_LOG)
+                self.assertEqual(report["host"]["gpu"], gpu)
+                self.assertEqual(report["host"]["driver"], driver)
+
     # -- fail: crash / device removal ---------------------------------------
 
     def test_crash_in_log(self):
@@ -821,6 +860,63 @@ class AnalyzeTests(unittest.TestCase):
                 self.assertEqual(code, expected_code)
                 self.assertEqual(report["status"], expected_status)
                 support.validate(report, schema)
+
+
+    def test_complete_summary_does_not_iterate_frame_intervals(self):
+        class NoIterList(list):
+            def __iter__(self):
+                raise AssertionError("complete summary must not scan frame intervals")
+
+        summary = {
+            "fps": 60.0,
+            "median_ms": 16.7,
+            "p95_ms": 18.0,
+            "p99_ms": 20.0,
+            "max_ms": 35.0,
+            "frames_over_250ms": 0,
+            "frames_over_500ms": 0,
+            "frames_over_1000ms": 0,
+        }
+        metrics = analyze.compute_metrics(summary, NoIterList([16.7]))
+        self.assertEqual(metrics["fps"], 60.0)
+        self.assertEqual(metrics["p95_ms"], 18.0)
+        self.assertEqual(metrics["max_ms"], 35.0)
+
+    def test_missing_hitch_counts_do_not_require_sorting(self):
+        from unittest import mock
+
+        summary = {
+            "fps": 60.0,
+            "median_ms": 16.7,
+            "p95_ms": 18.0,
+            "p99_ms": 20.0,
+            "max_ms": 600.0,
+            "frames_over_250ms": None,
+            "frames_over_500ms": None,
+            "frames_over_1000ms": None,
+        }
+        with mock.patch("builtins.sorted", side_effect=AssertionError("unexpected sort")):
+            metrics = analyze.compute_metrics(summary, [16.7, 250.1, 600.0])
+        self.assertEqual(metrics["frames_over_250ms"], 2)
+        self.assertEqual(metrics["frames_over_500ms"], 1)
+        self.assertEqual(metrics["frames_over_1000ms"], 0)
+
+    def test_missing_max_does_not_require_sorting_when_percentiles_exist(self):
+        from unittest import mock
+
+        summary = {
+            "fps": 60.0,
+            "median_ms": 16.7,
+            "p95_ms": 18.0,
+            "p99_ms": 20.0,
+            "max_ms": None,
+            "frames_over_250ms": 0,
+            "frames_over_500ms": 0,
+            "frames_over_1000ms": 0,
+        }
+        with mock.patch("builtins.sorted", side_effect=AssertionError("unexpected sort")):
+            metrics = analyze.compute_metrics(summary, [33.0, 16.0, 50.0])
+        self.assertEqual(metrics["max_ms"], 50.0)
 
 
 if __name__ == "__main__":

@@ -19,9 +19,23 @@ summary. The JSON gives FPS from frame-weighted milliseconds, the median of
 window P95 values and the largest reported interval. A full-run P95 cannot be
 reconstructed from window percentiles. Boundaries select whole reports.
 
+Compare `interval_change_p95_ms` in the CSV when two windows have similar FPS
+but one looks less smooth. It is the 95th percentile of the absolute difference
+between consecutive title-present intervals in that window, in milliseconds.
+The JSON gives the median of these window P95s and the number of windows with
+a measurement. Older logs without the change statistic leave it blank.
+These timings describe title presents; display scanout and generated frames
+need a separate measurement.
+
 Optional GPU columns need `LARP_CARD_TIMES=1` and a matching frame count.
 The logger lists only the heaviest zones. A missing zone stays unknown and
 coverage counts reports containing each metric. Queue waits may overlap.
+
+Use a separate run with `LARP_CARD_TIMES` unset to measure normal FPS. In
+one RTX 2060 SUPER test, enabling GPU timestamps in the same scene raised
+frame time from about 41 ms to 61–64 ms. The cost can vary with the work
+being measured. Keep the switch the same across runs when comparing FPS or
+frame time. [Measurements and settings from #4172](https://github.com/larpcity/larp/issues/4172).
 
 When the log includes the card-memory summary, the CSV also records per-window
 VRAM and shared GPU-memory use and budgets. The JSON reports peak VRAM and

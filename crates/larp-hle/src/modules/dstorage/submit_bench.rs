@@ -9,6 +9,7 @@ fn benchmark_submit_capacity_with_real_commands() {
             work: Condvar::new(),
             finished: Condvar::new(),
             destinations: Arc::new(Mutex::new(destinations::Destinations::default())),
+            workers_started: AtomicUsize::new(1),
         };
         let lane = Lane::new(0, 4160);
         let shared = Arc::clone(&lane.unsubmitted);

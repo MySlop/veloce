@@ -150,26 +150,32 @@ pub(crate) fn not_fuller() -> bool {
 /// What the shim answers for a move into no fuller heap (`E_ABORT`).
 const NOT_FULLER_HR: HRESULT = HRESULT(0x8000_4004_u32 as i32);
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (64 MB on >= 10 GB cards; 8 MB on smaller cards such as
-/// 8 GB GPUs to cut fragmented free space in half-empty blocks).
+/// The size of a heap of the pools' on a card of 10 GiB or more: textures of
+/// up to this are cut from such heaps (the allocator's own default size for
+/// its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
-const BLOCK_SMALL_CARD: u64 = 8 << 20;
+/// The size of a heap on a smaller card. A heap goes back only when it is
+/// empty, and the title's streamed textures come and go in pieces of a few
+/// megabytes: on a 6 GB card in a drive, 20 heaps of 64 MB held 506 MB of
+/// textures and 773 MB of free space, with the card past its budget by
+/// 820 MB. Half the size leaves half as much stranded in a heap with one
+/// texture left, and lets a heap empty twice as soon.
+pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
+/// Cards under this have heaps of [`SMALL_CARD_BLOCK`].
+const SMALL_CARD: u64 = 10 << 30;
 
-pub(crate) fn block_bytes() -> u64 {
-    static BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let b = BYTES.load(std::sync::atomic::Ordering::Relaxed);
-    if b != 0 {
-        return b;
-    }
-    let chosen = if crate::cardmem::is_small_card() { BLOCK_SMALL_CARD } else { BLOCK };
-    let _ = BYTES.compare_exchange(
-        0,
-        chosen,
-        std::sync::atomic::Ordering::Relaxed,
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    BYTES.load(std::sync::atomic::Ordering::Relaxed)
+/// The heap size for a card of `dedicated` bytes of its own memory (0:
+/// unknown, the default).
+pub(crate) fn block_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
+}
+
+/// The heap size chosen at the allocator's making ([`block_for`]).
+static CHOSEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BLOCK);
+
+/// The heap size of the pools now.
+pub(crate) fn block() -> u64 {
+    CHOSEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -187,11 +193,13 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
-            let block = block_bytes();
             let made = unsafe {
                 (|| -> windows::core::Result<Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                    let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
+                    let block = block_for(dedicated);
+                    CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
                     // Best fit only with the packer (`LARP_TEX_COMPACT=1`).
                     let best_fit = crate::mips::packer_on().into();
@@ -205,7 +213,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        block >> 20
+                        block() >> 20
                     );
                     Some(allocator)
                 }
@@ -232,7 +240,7 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let strict = STRICT.with(std::cell::Cell::get);
-    let grow: i32 = if strict.is_some() { 2 } else { crate::cardmem::may_grow(block_bytes()).into() };
+    let grow: i32 = if strict.is_some() { 2 } else { crate::cardmem::may_grow(block()).into() };
     let (away, more_than) = strict.unwrap_or((0, 0));
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
@@ -312,7 +320,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NOT_FULLER, STRICT, not_fuller, strict};
+    use super::*;
 
     #[test]
     fn strict_placement_holds_only_inside_and_only_on_its_thread() {
@@ -488,5 +496,14 @@ mod tests {
         // SAFETY: a test function of the shim's with no arguments, no device.
         // A bit a step: failed, nothing counted, counts again, taken off.
         assert_eq!(unsafe { larp_d3d12ma_test_count_fault() }, 0b1111);
+    }
+
+    #[test]
+    fn small_cards_get_smaller_heaps() {
+        assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(12 << 30), BLOCK);
+        assert_eq!(block_for(0), BLOCK);
+        assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
     }
 }

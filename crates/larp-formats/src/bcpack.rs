@@ -264,16 +264,19 @@ pub struct Tables {
 struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
-    fn bytes<const N: usize>(&mut self) -> [u8; N] {
-        let (head, rest) = self.0.split_at(N);
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let (head, rest) = self
+            .0
+            .split_first_chunk::<N>()
+            .ok_or(Error("table file ends early"))?;
         self.0 = rest;
-        head.try_into().unwrap_or([0; N])
+        Ok(*head)
     }
-    fn u8(&mut self) -> u8 {
-        self.bytes::<1>()[0]
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.bytes::<1>()?[0])
     }
-    fn u16(&mut self) -> u16 {
-        u16::from_le_bytes(self.bytes())
+    fn u16(&mut self) -> Result<u16, Error> {
+        Ok(u16::from_le_bytes(self.bytes()?))
     }
 }
 
@@ -401,7 +404,7 @@ impl Tables {
         for m in 0..MODELS {
             let mut f = [0u32; BUCKETS];
             for v in &mut f {
-                *v = u32::from(r.u16());
+                *v = u32::from(r.u16()?);
             }
             // Model 16 g + shape has g + 2 buckets; bucket b > 0 holds 2^(b-1) symbols.
             let used = m / 16 + 2;
@@ -449,22 +452,21 @@ impl Tables {
                 *b = st[1..].iter().filter(|&&s| s <= first).count() as u8;
             }
         }
-
-        let rank1_quad = pack_quad_table(&r.bytes());
-        let rank3a_pair = pack_pair_table(&r.bytes());
-        let rank3c_quad = pack_quad_table(&r.bytes());
-        let rank4_pair = pack_pair_table(&r.bytes());
-        let rank5_pair = pack_pair_table(&r.bytes());
+        let rank1_quad = pack_quad_table(&r.bytes()?);
+        let rank3a_pair = pack_pair_table(&r.bytes()?);
+        let rank3c_quad = pack_quad_table(&r.bytes()?);
+        let rank4_pair = pack_pair_table(&r.bytes()?);
+        let rank5_pair = pack_pair_table(&r.bytes()?);
 
         let mut ctrl7_meta = alloc_boxed_array::<Ctrl7Meta, 512>();
         for meta in ctrl7_meta.iter_mut() {
-            *meta = build_ctrl7_meta(r.u16());
+            *meta = build_ctrl7_meta(r.u16()?);
         }
 
         let mut bc1 = Vec::with_capacity(DICTIONARY);
         for _ in 0..DICTIONARY {
-            let ep: [u8; 6] = r.bytes();
-            let ix: [u8; 16] = r.bytes();
+            let ep: [u8; 6] = r.bytes()?;
+            let ix: [u8; 16] = r.bytes()?;
             bc1.push(Bc1Entry {
                 ep,
                 ix: pack_ix2(&ix),
@@ -473,8 +475,8 @@ impl Tables {
 
         let mut bc3 = Vec::with_capacity(DICTIONARY);
         for _ in 0..DICTIONARY {
-            let ep: [u8; 8] = r.bytes();
-            let ix: [u8; 32] = r.bytes();
+            let ep: [u8; 8] = r.bytes()?;
+            let ix: [u8; 32] = r.bytes()?;
             bc3.push(Bc3Entry {
                 ep,
                 ix_a: pack_ix3(&ix[..16]),
@@ -484,8 +486,8 @@ impl Tables {
 
         let mut bc4 = Vec::with_capacity(DICTIONARY);
         for _ in 0..DICTIONARY {
-            let ep: [u8; 2] = r.bytes();
-            let ix: [u8; 16] = r.bytes();
+            let ep: [u8; 2] = r.bytes()?;
+            let ix: [u8; 16] = r.bytes()?;
             bc4.push(Bc4Entry {
                 ep,
                 ix: pack_ix3(&ix),
@@ -494,45 +496,43 @@ impl Tables {
 
         let mut bc5 = Vec::with_capacity(DICTIONARY);
         for _ in 0..DICTIONARY {
-            let ep: [u8; 4] = r.bytes();
-            let ix: [u8; 32] = r.bytes();
+            let ep: [u8; 4] = r.bytes()?;
+            let ix: [u8; 32] = r.bytes()?;
             bc5.push(Bc5Entry {
                 ep,
                 ix0: pack_ix3(&ix[..16]),
                 ix1: pack_ix3(&ix[16..]),
             });
         }
-
         let bc6 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|_| -> Result<(Bc6Ep, Bc6Ix), Error> {
                 // The endpoint entry's mode byte plays no part in decoding.
-                r.u8();
+                let _ = r.u8()?;
                 let mut ep = Bc6Ep::default();
                 for v in ep.e.as_flattened_mut() {
-                    *v = r.u16();
+                    *v = r.u16()?;
                 }
                 let mut ix = Bc6Ix {
-                    mode: r.u8(),
+                    mode: r.u8()?,
                     ..Default::default()
                 };
                 for v in &mut ix.ix {
-                    *v = r.u16() as i16;
+                    *v = r.u16()? as i16;
                 }
-                (ep, ix)
+                Ok((ep, ix))
             })
-            .collect();
-
+            .collect::<Result<Vec<_>, Error>>()?;
         let bc7 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|_| -> Result<(Bc7Ep, Bc7Ix), Error> {
                 let mut ep = Bc7Ep {
-                    ctrl: r.u16(),
+                    ctrl: r.u16()?,
                     ..Default::default()
                 };
                 for v in ep.rows.as_flattened_mut() {
-                    *v = r.u16();
+                    *v = r.u16()?;
                 }
                 let mut ix = Bc7Ix {
-                    bits: [r.u8(), r.u8()],
+                    bits: [r.u8()?, r.u8()?],
                     ..Default::default()
                 };
                 // The 32 index slots follow the widths. The first word holds
@@ -544,19 +544,18 @@ impl Tables {
                 // word spills into set 1, which no entry uses (0 bits).
                 if old_bc7 {
                     // The reading before the fix: skip the word, 31 indices.
-                    r.u16();
+                    let _ = r.u16()?;
                     for v in &mut ix.ix.as_flattened_mut()[..31] {
-                        *v = r.u16() as i16;
+                        *v = r.u16()? as i16;
                     }
                 } else {
                     for v in ix.ix.as_flattened_mut() {
-                        *v = r.u16() as i16;
+                        *v = r.u16()? as i16;
                     }
                 }
-                (ep, ix)
+                Ok((ep, ix))
             })
-            .collect();
-
+            .collect::<Result<Vec<_>, Error>>()?;
         Ok(Tables {
             models,
             rank1_quad,
@@ -945,21 +944,21 @@ fn references_paired(s: &[u8]) -> (usize, usize) {
 }
 
 /// Block `i`'s reference `r`: 0 none, else `r` blocks back, before the first
-/// block into the dictionary.
+/// block into the dictionary. `None` when `r` reaches past the dictionary.
 #[inline(always)]
 fn pick<'a, T>(
     i: usize,
     r: usize,
-    history: &'a [T; HISTORY],
+    history: &'a [T],
     dictionary: &'a [T],
     zero: &'a T,
-) -> &'a T {
+) -> Option<&'a T> {
     if r == 0 {
-        zero
+        Some(zero)
     } else if r <= i {
-        &history[(i - r) & (HISTORY - 1)]
+        Some(&history[(i - r) & (HISTORY - 1)])
     } else {
-        &dictionary[r - i - 1]
+        dictionary.get(r - i - 1)
     }
 }
 
@@ -1057,8 +1056,12 @@ fn decode_bc1(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(8)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_unpaired(s);
-            let er = &pick(i, ep_ref, &history, dict, &zero).ep;
-            let ir = pick(i, ix_ref, &history, dict, &zero).ix;
+            let er = &pick(i, ep_ref, &history, dict, &zero)
+                .ok_or(Error("endpoint reference past the dictionary"))?
+                .ep;
+            let ir = pick(i, ix_ref, &history, dict, &zero)
+                .ok_or(Error("index reference past the dictionary"))?
+                .ix;
             let ep = [
                 er[0].wrapping_add(zz_u8(s[2])) & 0x1f,
                 er[1].wrapping_add(zz_u8(s[3])) & 0x3f,
@@ -1095,8 +1098,11 @@ fn decode_bc3(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_paired(s);
-            let er = &pick(i, ep_ref, &history, dict, &zero).ep;
-            let ir = pick(i, ix_ref, &history, dict, &zero);
+            let er = &pick(i, ep_ref, &history, dict, &zero)
+                .ok_or(Error("endpoint reference past the dictionary"))?
+                .ep;
+            let ir = pick(i, ix_ref, &history, dict, &zero)
+                .ok_or(Error("index reference past the dictionary"))?;
             let ep = [
                 er[0].wrapping_add(zz_u8(s[14])) & 0x1f,
                 er[1].wrapping_add(zz_u8(s[16])) & 0x3f,
@@ -1137,8 +1143,12 @@ fn decode_bc4(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(8)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_unpaired(s);
-            let er = &pick(i, ep_ref, &history, dict, &zero).ep;
-            let ir = pick(i, ix_ref, &history, dict, &zero).ix;
+            let er = &pick(i, ep_ref, &history, dict, &zero)
+                .ok_or(Error("endpoint reference past the dictionary"))?
+                .ep;
+            let ir = pick(i, ix_ref, &history, dict, &zero)
+                .ok_or(Error("index reference past the dictionary"))?
+                .ix;
             let ep = [
                 er[0].wrapping_add(zz_u8(s[2])),
                 er[1].wrapping_add(zz_u8(s[3])),
@@ -1170,8 +1180,11 @@ fn decode_bc5(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
         for (k, (s, out)) in recs.iter().zip(out_strip.chunks_exact_mut(16)).enumerate() {
             let i = block_base + k;
             let (ep_ref, ix_ref) = references_paired(s);
-            let er = &pick(i, ep_ref, &history, dict, &zero).ep;
-            let ir = pick(i, ix_ref, &history, dict, &zero);
+            let er = &pick(i, ep_ref, &history, dict, &zero)
+                .ok_or(Error("endpoint reference past the dictionary"))?
+                .ep;
+            let ir = pick(i, ix_ref, &history, dict, &zero)
+                .ok_or(Error("index reference past the dictionary"))?;
             let ep = [
                 er[0].wrapping_add(zz_u8(s[4])),
                 er[1].wrapping_add(zz_u8(s[5])),
@@ -1392,7 +1405,9 @@ fn decode_bc7_with(
             let subsets = usize::from(meta.subsets);
             let prec = meta.prec;
             let columns = usize::from(meta.columns);
-            let r = &pick(i, ep_ref, history, dict, &zero).0;
+            let r = &pick(i, ep_ref, history, dict, &zero)
+                .ok_or(Error("endpoint reference past the dictionary"))?
+                .0;
             let mut ep = Bc7Ep {
                 ctrl: meta.ctrl,
                 rows: [[0; 8]; 3],
@@ -1448,7 +1463,9 @@ fn decode_bc7_with(
             }
 
             let bits = meta.idx_bits;
-            let rx = &pick(i, ix_ref, history, dict, &zero).1;
+            let rx = &pick(i, ix_ref, history, dict, &zero)
+                .ok_or(Error("index reference past the dictionary"))?
+                .1;
             let mut ix = Bc7Ix {
                 bits,
                 ix: [[0; 16]; 2],
@@ -1770,7 +1787,9 @@ fn decode_bc6_with(
             let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
             let e0 = [wide(s[4], s[5]), wide(s[6], s[7]), wide(s[8], s[9])].map(z);
             let e1 = [wide(s[10], s[11]), wide(s[12], s[13]), wide(s[14], s[15])].map(z);
-            let r = &pick(i, ep_ref, history, dict, &zero).0;
+            let r = &pick(i, ep_ref, history, dict, &zero)
+                .ok_or(Error("endpoint reference past the dictionary"))?
+                .0;
             let mut ep = Bc6Ep::default();
             let m0 = 0xffffu16 << shift[0];
             let m1 = [
@@ -1804,7 +1823,9 @@ fn decode_bc6_with(
                 ep.e[3] = ep.e[1];
             }
 
-            let rx = &pick(i, ix_ref, history, dict, &zero).1;
+            let rx = &pick(i, ix_ref, history, dict, &zero)
+                .ok_or(Error("index reference past the dictionary"))?
+                .1;
             let bits = bc6_index_bits(mode);
             let mut ix = Bc6Ix { mode, ix: [0; 16] };
             decode_index_set(
@@ -1946,7 +1967,7 @@ mod tests {
                     .unwrap();
                 for m in 0..MODELS {
                     for f in &mut freq[m] {
-                        *f = u32::from(r.u16());
+                        *f = u32::from(r.u16()?);
                     }
                     let used = m / 16 + 2;
                     let mut at = 0u32;
@@ -1966,47 +1987,47 @@ mod tests {
                         *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
                     }
                 }
-                let rank1 = r.bytes();
-                let rank3a = r.bytes();
-                let rank3c = r.bytes();
-                let rank4 = r.bytes();
-                let rank5 = r.bytes();
+                let rank1 = r.bytes()?;
+                let rank3a = r.bytes()?;
+                let rank3c = r.bytes()?;
+                let rank4 = r.bytes()?;
+                let rank5 = r.bytes()?;
                 let mut ctrl7 = [0u16; 512];
                 for c in &mut ctrl7 {
-                    *c = r.u16();
+                    *c = r.u16()?;
                 }
                 let bc1 = plain_dict(&mut r, 6, 16);
                 let bc3 = plain_dict(&mut r, 8, 32);
                 let bc4 = plain_dict(&mut r, 2, 16);
                 let bc5 = plain_dict(&mut r, 4, 32);
                 let bc6 = (0..DICTIONARY)
-                    .map(|_| {
-                        r.u8();
+                    .map(|_| -> Result<(Bc6Ep, Bc6Ix), Error> {
+                        let _ = r.u8()?;
                         let mut ep = Bc6Ep::default();
                         for v in ep.e.as_flattened_mut() {
-                            *v = r.u16();
+                            *v = r.u16()?;
                         }
                         let mut ix = Bc6Ix {
-                            mode: r.u8(),
+                            mode: r.u8()?,
                             ..Default::default()
                         };
                         for v in &mut ix.ix {
-                            *v = r.u16() as i16;
+                            *v = r.u16()? as i16;
                         }
-                        (ep, ix)
+                        Ok((ep, ix))
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, Error>>()?;
                 let bc7 = (0..DICTIONARY)
-                    .map(|_| {
+                    .map(|_| -> Result<(Bc7Ep, Bc7Ix), Error> {
                         let mut ep = Bc7Ep {
-                            ctrl: r.u16(),
+                            ctrl: r.u16()?,
                             ..Default::default()
                         };
                         for v in ep.rows.as_flattened_mut() {
-                            *v = r.u16();
+                            *v = r.u16()?;
                         }
                         let mut ix = Bc7Ix {
-                            bits: [r.u8(), r.u8()],
+                            bits: [r.u8()?, r.u8()?],
                             ..Default::default()
                         };
                         // The console's decoder takes the word after the widths
@@ -2015,11 +2036,11 @@ mod tests {
                         // late and the last spills into set 1, which no entry
                         // uses (0 bits).
                         for v in ix.ix.as_flattened_mut() {
-                            *v = r.u16() as i16;
+                            *v = r.u16()? as i16;
                         }
-                        (ep, ix)
+                        Ok((ep, ix))
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, Error>>()?;
                 Ok(RefTables {
                     freq,
                     start,
@@ -3646,6 +3667,61 @@ mod tests {
         }
     }
 
+    /// Pins the reference contract for in-range references: `r == 0` is the
+    /// zero block, `r <= i` is `history[(i - r) % HISTORY]`, and
+    /// `r - i - 1 < 255` is `dictionary[r - i - 1]`. The out-of-range fix
+    /// must not change any of these.
+    #[test]
+    fn pick_returns_same_reference_for_valid_refs() {
+        let dictionary: Vec<usize> = (0..DICTIONARY).collect();
+        let history: Vec<usize> = (0..HISTORY).collect();
+        let zero = usize::MAX;
+        for i in 0..HISTORY {
+            assert_eq!(pick(i, 0, &history, &dictionary, &zero), Some(&zero));
+            for r in 1..=i.min(HISTORY) {
+                assert_eq!(
+                    pick(i, r, &history, &dictionary, &zero),
+                    Some(&history[(i - r) % HISTORY])
+                );
+            }
+            for k in 0..DICTIONARY {
+                let r = i + 1 + k;
+                assert_eq!(
+                    pick(i, r, &history, &dictionary, &zero),
+                    Some(&dictionary[k])
+                );
+            }
+        }
+    }
+
+    /// A reference past the 255-entry dictionary is corrupt: `pick` must
+    /// return `None` (the decode loops turn it into `Err(Error)`) instead of
+    /// indexing out of bounds and panicking.
+    #[test]
+    fn pick_rejects_reference_past_dictionary() {
+        let dictionary: Vec<usize> = (0..DICTIONARY).collect();
+        let history: Vec<usize> = (0..HISTORY).collect();
+        let zero = usize::MAX;
+        assert_eq!(pick(0, 300, &history, &dictionary, &zero), None);
+        // The last in-range dictionary reference still resolves.
+        assert_eq!(
+            pick(0, DICTIONARY, &history, &dictionary, &zero),
+            Some(&dictionary[DICTIONARY - 1])
+        );
+    }
+
+    #[test]
+    fn table_parser_rejects_a_model_that_does_not_tile_65536() {
+        let mut bytes = BUILTIN.to_vec();
+        let first = u16::from_le_bytes([bytes[0], bytes[1]]);
+        bytes[..2].copy_from_slice(&(first + 1).to_le_bytes());
+
+        assert!(matches!(
+            Tables::parse_with(&bytes, false),
+            Err(Error("a model does not tile 65536"))
+        ));
+    }
+
     #[test]
     fn malformed_input_is_an_error() {
         let raw = tables();
@@ -3678,5 +3754,29 @@ mod tests {
         let mut no_tiling = tables();
         no_tiling[0] = 1;
         assert!(Tables::parse(&no_tiling).is_err());
+    }
+
+    #[test]
+    fn reader_past_end_is_error_not_panic() {
+        let mut r = Reader(&[1, 2, 3]);
+        assert_eq!(r.bytes::<2>().unwrap(), [1, 2]);
+        // Only one byte left: reading two used to panic in split_at.
+        assert!(r.bytes::<2>().is_err());
+        // The failed read consumed nothing.
+        assert_eq!(r.u8().unwrap(), 3);
+        assert!(r.u8().is_err());
+        assert!(r.u16().is_err());
+    }
+
+    /// Pins the size gate in `parse_with` that keeps every slice reaching
+    /// the `Reader` exactly `TABLES_SIZE` long (this passed before the
+    /// `Reader` became fallible too).
+    #[test]
+    fn parse_with_rejects_wrong_size() {
+        assert!(Tables::parse_with(&BUILTIN[..BUILTIN.len() - 1], false).is_err());
+        let mut oversized = BUILTIN.to_vec();
+        oversized.push(0);
+        assert!(Tables::parse_with(&oversized, false).is_err());
+        assert!(Tables::parse_with(&[], true).is_err());
     }
 }

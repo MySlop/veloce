@@ -263,9 +263,14 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
         plan_bounds(&sums)
     };
+    let mut sent_lists = 0usize;
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        sent_lists += host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+    }
+    drop(submitted);
+    if sent_lists > 0 && queue == crate::queues::GRAPHICS {
+        crate::dlssfg::graphics_submitted(host, sent_lists);
     }
 }
 
