@@ -575,6 +575,11 @@ fn classify_tag(d: &FrameDelta) -> Tag {
     if back_ms >= 8.0 {
         return Tag::CopyBack;
     }
+    // Large streaming mip-upload bursts (>= 16 MiB with >= 15 ms prep) dominate
+    // frame preparation even when routine RT builds ran on the same frame.
+    if d.mip_kb >= 16_384 && prep_ms >= 15.0 {
+        return Tag::MipUpload;
+    }
     if d.rt_builds.saturating_add(d.rt_rehydrates) >= 4
         && (prep_ms >= 8.0 || gpu_wait_ms >= 6.0)
     {
@@ -689,6 +694,8 @@ struct MinuteRecord {
     hitches: u64,
     vram_mb: u64,
     shared_mb: u64,
+    heaps_free_mb: u64,
+    stream_free_mb: u64,
     by_tag: [u64; TAG_COUNT],
 }
 
@@ -822,7 +829,7 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
             w,
             "{{\"kind\":\"minute\",\"min\":{},\"frames\":{},\"world_frames\":{},\"fps\":{:.1},\
              \"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"low1_fps\":{:.1},\"max_dt\":{:.1},\
-             \"hitches\":{},\"vram\":{},\"shared\":{},\"by_tag\":{}}}",
+             \"hitches\":{},\"vram\":{},\"shared\":{},\"heaps_free\":{},\"stream_free\":{},\"by_tag\":{}}}",
             m.minute,
             m.frames,
             m.world_frames,
@@ -835,6 +842,8 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
             m.hitches,
             m.vram_mb,
             m.shared_mb,
+            m.heaps_free_mb,
+            m.stream_free_mb,
             format_by_tag(&m.by_tag),
         ),
         Event::Summary(s) => {
@@ -1036,6 +1045,7 @@ impl Tracker {
             let by_tag = std::mem::take(&mut self.minute_tags);
             let frames = std::mem::take(&mut self.minute_all_frames);
             let hitches = std::mem::take(&mut self.minute_hitches);
+            let mem = crate::hostmem::now();
             minute_out = Some(MinuteRecord {
                 minute: self.minute_index,
                 frames,
@@ -1049,6 +1059,8 @@ impl Tracker {
                 hitches,
                 vram_mb: delta.vram_used_mb,
                 shared_mb: delta.shared_mb,
+                heaps_free_mb: mem.free[crate::hostmem::Place::Card as usize] >> 20,
+                stream_free_mb: mem.streamed_free >> 20,
                 by_tag,
             });
         }
@@ -1324,6 +1336,18 @@ mod tests {
             }),
             Tag::MipUpload
         );
+        // Heavy streaming mip bursts take priority over routine concurrent RT builds.
+        assert_eq!(
+            classify_tag(&FrameDelta {
+                rt_builds: 12,
+                rt_rehydrates: 6,
+                mip_uploads: 240,
+                mip_kb: 65_536,
+                prep_us: 120_000,
+                ..base
+            }),
+            Tag::MipUpload
+        );
         assert_eq!(
             classify_tag(&FrameDelta { prep_us: 18_000, ..base }),
             Tag::CpuPrep
@@ -1430,7 +1454,7 @@ mod tests {
         assert!(lines.len() >= 4, "expected start + hitch + minute + summary, got:\n{body}");
         assert!(lines[0].contains("\"kind\":\"start\""));
         assert!(lines.iter().any(|l| l.contains("\"kind\":\"hitch\"") && l.contains("\"tag\":\"gpu_wait\"") && l.contains("\"wait_why\":\"present_sync\"")));
-        assert!(lines.iter().any(|l| l.contains("\"kind\":\"minute\"")));
+        assert!(lines.iter().any(|l| l.contains("\"kind\":\"minute\"") && l.contains("\"heaps_free\":") && l.contains("\"stream_free\":")));
         assert!(lines.last().unwrap().contains("\"kind\":\"summary\"") && lines.last().unwrap().contains("\"top_hitches\":["));
     }
 }
