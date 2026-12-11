@@ -73,6 +73,46 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or
+/// `on`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
+/// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
+/// frame-rate line, for a measurement in one run; 0 (unset or anything
+/// else) leaves them as the title made them.
+pub(crate) fn opt_record_priority() -> u8 {
+    *RECORD_PRIORITY.get_or_init(|| {
+        let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
+        tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY)");
+        mode
+    })
+}
+
+/// [`opt_record_priority`]'s mode, read once.
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+/// [`opt_record_priority`]'s mode if it has been read (at the first reset of
+/// a title list), else 0, without reading it: a report line asks this and
+/// says nothing of the setting before the title has recorded anything.
+pub(crate) fn record_priority_if_read() -> u8 {
+    RECORD_PRIORITY.get().copied().unwrap_or(0)
+}
+
+/// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for, through the
+/// shared switch parser (`larp_core::switch::word_in`): the listed words
+/// (`0`, `off`, `1`, `on`, `ab`, case-insensitive, padding ignored) map to
+/// 0/0/1/1/2; unset or empty is 0, and any other spelling warns and is 0.
+/// See [`opt_record_priority`].
+fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    match larp_core::switch::word_in(
+        "LARP_OPT_RECORD_PRIORITY",
+        value,
+        &["0", "off", "1", "on", "ab"],
+    ) {
+        Some("1" | "on") => 1,
+        Some("ab") => 2,
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
@@ -93,6 +133,25 @@ mod tests {
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
             );
+        }
+    }
+
+    #[test]
+    fn record_priority_is_opt_in() {
+        use super::record_priority_mode;
+        for (v, mode) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("0"), 0),
+            (Some("off"), 0),
+            (Some("yes"), 0),
+            (Some("1"), 1),
+            (Some(" on "), 1),
+            (Some("ON"), 1),
+            (Some("ab"), 2),
+            (Some("AB\r\n"), 2),
+        ] {
+            assert_eq!(record_priority_mode(v.map(std::ffi::OsStr::new)), mode, "{v:?}");
         }
     }
 }
