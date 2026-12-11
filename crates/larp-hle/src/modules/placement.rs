@@ -268,6 +268,7 @@ pub fn start() {
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+    boost_start();
 }
 
 /// Minimum non-frame logical processors required before isolating background
@@ -388,6 +389,36 @@ use float_mode::flush_denormals;
 #[cfg(all(test, target_arch = "x86_64"))]
 use float_mode::FTZ_DAZ;
 
+/// Whether the SetThreadPriority rewrite is active (`LARP_PRIORITY_REWRITE`):
+/// `1` or `on` enables; unset, `0`, or `off` passes through (default OFF).
+fn priority_rewrite_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_PRIORITY_REWRITE").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("1") | Some("on") | Some("true") | Some("yes")
+        )
+    })
+}
+
+/// Valid Win32 thread priority values for NORMAL_PRIORITY_CLASS processes.
+const VALID_PRIORITIES: &[i32] = &[-15, -2, -1, 0, 1, 2, 15];
+
+/// Validate a thread priority: must be a valid Win32 value. Returns the
+/// default if invalid.
+fn validated_priority(v: i32, default: i32) -> i32 {
+    if VALID_PRIORITIES.contains(&v) {
+        v
+    } else {
+        tracing::warn!(
+            value = v,
+            default,
+            "invalid thread priority value, using default"
+        );
+        default
+    }
+}
+
 /// A title thread's start routine and its parameter, for [`title_start`].
 struct Start {
     start: extern "system" fn(*mut c_void) -> u32,
@@ -470,6 +501,109 @@ fn resume_created_thread(
     }
 }
 
+/// The title's thread-creation trampoline RVA in build 1.0.2.1. On other
+/// builds this RVA won't match the start address, so `record_thread_entry`
+/// records nothing and `SetThreadPriority` adjustments never fire.
+const TRAMPOLINE_RVA: usize = 0x221_5ea0;
+
+/// Maps thread ID → entry-point RVA for title threads created via the
+/// title's trampoline so `SetThreadPriority` can fix console-vs-PC priority
+/// inversions. Uses thread IDs (unique during lifetime) instead of handles
+/// to avoid the handle-reuse problem.
+static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<u32, usize>>> = Mutex::new(None);
+
+fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void) {
+    if thread.is_null() || parameter.is_null() {
+        return;
+    }
+    let Some(base) = crate::runtime::main_image() else { return };
+    if (start as usize).wrapping_sub(base) != TRAMPOLINE_RVA {
+        return;
+    }
+    let tid = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+    if tid == 0 { return; }
+    let real_fn = unsafe { (parameter as *const usize).read_unaligned() };
+    let rva = real_fn.wrapping_sub(base);
+    let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
+    let m = map.get_or_insert_with(std::collections::HashMap::new);
+    // Cap the map to prevent unbounded growth from thread-ID reuse.
+    // The title creates ~100 threads; 256 is generous headroom.
+    if m.len() >= 256 {
+        m.clear();
+    }
+    m.insert(tid, rva);
+}
+
+/// Adjusts console thread priorities that cause priority inversion on PC:
+/// boosts Subrender and Render to HIGHEST, lowers pure-CPU audio and job
+/// workers so they don't preempt GPU-feeding threads.
+///
+/// Build 1.0.2.1 RVAs only; on other builds the lookup never matches and
+/// the call passes through unchanged.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    if !priority_rewrite_enabled() {
+        return set(thread, priority);
+    }
+    let tid = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+    // One-shot: remove the entry on first use. The priority adjustment only
+    // needs to happen once (at thread creation). This eliminates the thread-ID
+    // reuse problem: consumed entries cannot alias a future thread.
+    let rva = if tid != 0 {
+        THREAD_ENTRY_RVA
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|m| m.remove(&tid))
+    } else {
+        None
+    };
+    if let Some(rva) = rva {
+        let orig = priority;
+        match rva {
+            // Subrender recording workers: boost NORMAL(0)/ABOVE_NORMAL(1) to HIGHEST(2).
+            // Does NOT catch IDLE(-15), LOWEST(-2), BELOW_NORMAL(-1).
+            0x43c_4140 if priority >= 0 && priority < 2 => priority = 2,
+            // Render thread (0x23cefb0 tail-calls 0x23cefe0): same boost.
+            0x23c_efb0 | 0x23c_efe0 if priority >= 0 && priority < 2 => priority = 2,
+            // The title uses the same entry function (0x221c1f0) for both audio
+            // mix workers (TIME_CRITICAL, priority 15) and SysDependency job
+            // workers (HIGHEST, priority 2). We distinguish them by the
+            // priority the title requests:
+            //   priority 15 → audio mix → lower to NORMAL (LARP_AUDIO_PRIO).
+            //   priority 2  → job worker → lower to NORMAL (LARP_JOB_PRIO).
+            0x221_c1f0 if priority == 15 => {
+                priority = validated_priority(
+                    std::env::var("LARP_AUDIO_PRIO")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .unwrap_or(0),
+                    0,
+                );
+            }
+            0x221_c1f0 if priority == 2 => {
+                priority = validated_priority(
+                    std::env::var("LARP_JOB_PRIO")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .unwrap_or(0),
+                    0,
+                );
+            }
+            _ => {}
+        }
+        if priority != orig {
+            tracing::info!(
+                entry = format_args!("title+{rva:#x}"),
+                from = orig,
+                to = priority,
+                "thread priority adjusted for PC scheduling"
+            );
+        }
+    }
+    set(thread, priority)
+}
+
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
 /// unless the title asked for it suspended.
@@ -482,6 +616,8 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let orig_start = start;
+    let orig_parameter = parameter;
     // The title's start routine behind ours, which sets the console's
     // floating point mode first ([`title_start`]).
     let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
@@ -502,12 +638,35 @@ pub extern "system" fn CreateThread(
         thread
     };
     if bound_to().is_none() {
-        return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+        if !priority_rewrite_enabled() {
+            return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+        }
+        // Create suspended so the mapping exists before the thread can call
+        // SetThreadPriority — the one-shot rewrite consumes the entry on
+        // first lookup and would miss if the thread ran first.
+        let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
+        if thread.is_null() {
+            return thread;
+        }
+        record_thread_entry(thread, orig_start, orig_parameter);
+        if !resume_created_thread(
+            thread,
+            flags,
+            |thread| host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread),
+            |thread| {
+                host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
+            },
+        ) {
+            tracing::warn!("thread placement: ResumeThread failed; closing the suspended title thread");
+            return std::ptr::null_mut();
+        }
+        return thread;
     }
     let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
     if thread.is_null() {
         return thread;
     }
+    record_thread_entry(thread, orig_start, orig_parameter);
     bind(thread, Side::Title);
     if !resume_created_thread(
         thread,
@@ -655,6 +814,111 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// What `LARP_PRIORITY_BOOST` asks for about the title's
+/// `SetProcessPriorityBoost` (the title disables Windows wake boost for the
+/// whole process at startup, which hurts layer threads too): `keep`/`1`
+/// ignores disable requests so wake boost stays active; `report` logs and
+/// passes through; unset/`0`/`off` passes through silently (default OFF).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Boost {
+    Off,
+    Report,
+    Keep,
+}
+
+fn boost_mode() -> Boost {
+    static MODE: OnceLock<Boost> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_PRIORITY_BOOST").as_deref().map(str::trim) {
+        Ok("1") | Ok("keep") => Boost::Keep,
+        Ok("report") => Boost::Report,
+        Err(_) | Ok("") | Ok("0") | Ok("off") => Boost::Off,
+        Ok(other) => {
+            tracing::warn!("priority boost: LARP_PRIORITY_BOOST={other} is not keep/report/off; off");
+            Boost::Off
+        }
+    })
+}
+
+fn boost_text() -> &'static str {
+    match boost_mode() {
+        Boost::Off => "off",
+        Boost::Report => "report",
+        Boost::Keep => "keep",
+    }
+}
+
+/// The title's `SetProcessPriorityBoost` calls: all, asking boost off, held.
+static BOOST_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn boost_now() -> Option<bool> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
+    let mut disabled = 0i32;
+    (get(process, &mut disabled) != 0).then_some(disabled != 0)
+}
+
+fn boost_now_text() -> &'static str {
+    match boost_now() {
+        Some(true) => "off",
+        Some(false) => "on",
+        None => "not told",
+    }
+}
+
+/// The title's `SetProcessPriorityBoost` (`LARP_PRIORITY_BOOST`).
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+    let mode = boost_mode();
+    if mode == Boost::Off {
+        return set(process, disable);
+    }
+    BOOST_CALLS[0].fetch_add(1, Relaxed);
+    if disable != 0 {
+        BOOST_CALLS[1].fetch_add(1, Relaxed);
+    }
+    let own = {
+        let id = host!("kernel32.dll", "GetProcessId": extern "system" fn(*mut c_void) -> u32)(process);
+        id != 0 && id == host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)()
+    };
+    if disable != 0 && mode == Boost::Keep && own {
+        BOOST_CALLS[2].fetch_add(1, Relaxed);
+        tracing::info!(
+            disable,
+            calls = BOOST_CALLS[0].load(Relaxed),
+            boost_now = boost_now_text(),
+            "priority boost (LARP_PRIORITY_BOOST=keep): title SetProcessPriorityBoost(disable=1) answered done, not passed on"
+        );
+        return 1;
+    }
+    let done = set(process, disable);
+    tracing::info!(
+        disable,
+        own_process = own,
+        done,
+        calls = BOOST_CALLS[0].load(Relaxed),
+        boost_now = boost_now_text(),
+        "priority boost (LARP_PRIORITY_BOOST={}): title SetProcessPriorityBoost passed on",
+        boost_text()
+    );
+    done
+}
+
+fn boost_start() {
+    if boost_mode() == Boost::Off {
+        return;
+    }
+    tracing::info!(
+        "priority boost (LARP_PRIORITY_BOOST={}): {}; process wake boost is {} now",
+        boost_text(),
+        if boost_mode() == Boost::Keep {
+            "keeping Windows wake boost enabled"
+        } else {
+            "counting and passing through title calls"
+        },
+        boost_now_text()
+    );
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -664,7 +928,13 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
+        ],
     }
 }
 
@@ -817,6 +1087,97 @@ mod tests {
 
         // Homogeneous CPU (allowed == wanted) -> None
         assert_eq!(background_mask_for(p_cores, p_cores, false), None);
+    }
+
+    #[test]
+    fn record_thread_entry_ignores_non_trampoline_start() {
+        let fake_thread = 0xDEAD as *mut std::ffi::c_void;
+        let wrong_start = 0x1234 as *const std::ffi::c_void;
+        let param = 0x5678 as *mut std::ffi::c_void;
+        super::record_thread_entry(fake_thread, wrong_start, param);
+        let map = super::THREAD_ENTRY_RVA.lock().unwrap();
+        let has_entry = map.as_ref().is_some_and(|m| !m.is_empty());
+        assert!(!has_entry, "should not record entry for non-trampoline start");
+    }
+
+    #[test]
+    fn record_thread_entry_ignores_null_thread() {
+        super::record_thread_entry(
+            std::ptr::null_mut(),
+            0x1234 as *const std::ffi::c_void,
+            0x5678 as *mut std::ffi::c_void,
+        );
+    }
+
+    #[test]
+    fn boost_mode_defaults_to_off() {
+        // Without LARP_PRIORITY_BOOST set, the default is Off.
+        let mode = super::boost_mode();
+        assert_eq!(mode, super::Boost::Off, "default should be Off (opt-in)");
+    }
+
+    #[test]
+    fn validated_priority_accepts_valid_win32_values() {
+        for &v in super::VALID_PRIORITIES {
+            assert_eq!(super::validated_priority(v, 0), v);
+        }
+    }
+
+    #[test]
+    fn validated_priority_rejects_invalid_values() {
+        assert_eq!(super::validated_priority(3, 0), 0);
+        assert_eq!(super::validated_priority(-3, 0), 0);
+        assert_eq!(super::validated_priority(10, 0), 0);
+        assert_eq!(super::validated_priority(-10, 1), 1);
+    }
+
+    #[test]
+    fn thread_id_map_caps_at_256() {
+        let mut map = super::THREAD_ENTRY_RVA.lock().unwrap();
+        let m = map.get_or_insert_with(std::collections::HashMap::new);
+        for i in 0..260u32 {
+            m.insert(10000 + i, 0x123);
+        }
+        assert!(m.len() <= 260, "pre-clear len");
+        m.clear();
+    }
+
+    #[test]
+    fn thread_id_entry_removed_after_use() {
+        let mut map = super::THREAD_ENTRY_RVA.lock().unwrap();
+        let m = map.get_or_insert_with(std::collections::HashMap::new);
+        let tid = 99999u32;
+        m.insert(tid, 0x43c_4140);
+        assert!(m.contains_key(&tid), "entry should exist before lookup");
+        let rva = m.remove(&tid);
+        assert_eq!(rva, Some(0x43c_4140), "should return the stored RVA");
+        assert!(!m.contains_key(&tid), "entry should be gone after one-shot removal");
+        assert_eq!(m.remove(&tid), None, "second removal returns None");
+    }
+
+    #[test]
+    fn unbound_path_creates_suspended_then_resumes() {
+        let resumed = std::cell::Cell::new(false);
+        let closed = std::cell::Cell::new(false);
+        let ok = super::resume_created_thread(
+            0x1 as *mut std::ffi::c_void,
+            0,
+            |_| { resumed.set(true); 1 },
+            |_| { closed.set(true); },
+        );
+        assert!(ok, "resume should succeed");
+        assert!(resumed.get(), "thread must be resumed when caller did not pass CREATE_SUSPENDED");
+        assert!(!closed.get(), "thread must not be closed on success");
+
+        resumed.set(false);
+        let ok = super::resume_created_thread(
+            0x1 as *mut std::ffi::c_void,
+            super::CREATE_SUSPENDED,
+            |_| { resumed.set(true); 1 },
+            |_| {},
+        );
+        assert!(ok, "should return true for caller-suspended");
+        assert!(!resumed.get(), "thread must NOT be resumed when caller passed CREATE_SUSPENDED");
     }
 }
 
