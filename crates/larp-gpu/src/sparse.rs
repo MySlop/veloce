@@ -428,7 +428,6 @@ impl Sparse {
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
         let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
-        let mut present: Vec<u32> = Vec::new();
         let mut missing: Vec<u32> = Vec::new();
         {
             let mut r = registry();
@@ -437,7 +436,6 @@ impl Sparse {
                 if let Some(k) = entry.chunks.get_mut(&c) {
                     k.users += 1;
                     k.idle_at = None;
-                    present.push(c);
                 } else {
                     missing.push(c);
                 }
@@ -450,7 +448,7 @@ impl Sparse {
         // stall never freezes `sparse::send()` on the GPU submission thread.
         let mut allocated: Vec<(u32, crate::heaps::Tiles)> = Vec::with_capacity(missing.len());
         let mut failed = false;
-        for c in missing {
+        for &c in &missing {
             match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
                 Some(tiles) => allocated.push((c, tiles)),
                 None => {
@@ -461,6 +459,7 @@ impl Sparse {
         }
         if failed {
             drop(allocated);
+            let present = span_present_chunks(first, last, &missing);
             if !present.is_empty() {
                 let freed = {
                     let mut r = registry();
@@ -1117,4 +1116,28 @@ mod tests {
         assert_eq!(split, runs);
         assert_eq!(ends, vec![2, 3]);
     }
+
+    #[test]
+    fn span_present_chunks_reconstructs_complement_of_sorted_missing() {
+        assert_eq!(super::span_present_chunks(4, 9, &[5, 7, 9]), vec![4, 6, 8]);
+        assert_eq!(super::span_present_chunks(4, 6, &[4, 5, 6]), Vec::<u32>::new());
+        assert_eq!(super::span_present_chunks(4, 6, &[]), vec![4, 5, 6]);
+    }
+}
+
+/// Reconstructs the chunks in `first..=last` that were already present (not in
+/// strictly ascending `missing`), avoiding a `present: Vec<u32>` allocation on
+/// the common [`Sparse::span`] hit path where `missing` is empty.
+fn span_present_chunks(first: u32, last: u32, missing: &[u32]) -> Vec<u32> {
+    let total = (last - first + 1) as usize;
+    let mut present = Vec::with_capacity(total.saturating_sub(missing.len()));
+    let mut mi = 0;
+    for c in first..=last {
+        if missing.get(mi) == Some(&c) {
+            mi += 1;
+        } else {
+            present.push(c);
+        }
+    }
+    present
 }

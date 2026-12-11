@@ -31,7 +31,8 @@ pub(crate) fn hooked() -> bool {
 }
 
 /// Reads a `T` of title memory at `at` (any title address); None if it is
-/// not readable.
+/// not readable. Uses in-place fault-guarded reads (`read_into_known`) unless
+/// `LARP_RT_READ_IN_PLACE=0`.
 fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
@@ -39,7 +40,21 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
+    read_slice(at, bytes).then_some(v)
+}
+
+fn read_slice(at: u64, dst: &mut [u8]) -> bool {
+    if at == 0 {
+        return false;
+    }
+    if crate::rt::read_in_place() {
+        match crate::host::read_into_known(at as *const u8, dst) {
+            crate::host::KnownRead::InPlace => true,
+            crate::host::KnownRead::Read(ok) => ok,
+        }
+    } else {
+        crate::host::read_into(at as *const u8, dst)
+    }
 }
 
 /// The bytes of an index buffer in the console's packed format (DXGI
@@ -56,18 +71,36 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
-    let mut records = vec![0u8; (blocks * 16) as usize];
-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        packed_indices_len(d0, d1, &records)
-    } else {
-        // The records could not be read: the furthest placement falls back
-        // to the format's maximum.
-        packed_indices_len(d0, d1, &[])
+    if blocks == 0 {
+        return packed_indices_len(d0, d1, &[]);
     }
+    let byte_len = (blocks * 16) as usize;
+    // Reuse thread-local scratch (capped at 256 KiB retained) to avoid
+    // per-geometry heap allocations during BLAS streaming bursts.
+    const MAX_RETAINED_SCRATCH: usize = 256 << 10;
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    RECORDS.with(|cell| {
+        let mut records = cell.borrow_mut();
+        records.resize(byte_len, 0);
+        let len = if read_slice(ib + 12, &mut records) {
+            packed_indices_len(d0, d1, &records)
+        } else {
+            // The records could not be read: the furthest placement falls back
+            // to the format's maximum.
+            packed_indices_len(d0, d1, &[])
+        };
+        records.clear();
+        if records.capacity() > MAX_RETAINED_SCRATCH {
+            records.shrink_to(MAX_RETAINED_SCRATCH);
+        }
+        len
+    })
 }
 
 /// The header and block-record arithmetic of [`packed_indices`], pure: the
@@ -448,5 +481,21 @@ mod tests {
         // block record past the shorter copy, so keep the old bound.
         let expected = 12 + 4 * 5 + 2 * 0x1FFFF + 256 + 4;
         assert_eq!(packed_indices_len(0, 5, &[]), expected);
+    }
+
+    #[test]
+    fn packed_indices_reads_header_and_records_via_tls_scratch() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3u32.to_le_bytes()); // 3 blocks
+        buf.extend_from_slice(&12u32.to_le_bytes()); // 12 triangles
+        buf.extend_from_slice(&0u32.to_le_bytes()); // unused header dword 2
+        buf.extend_from_slice(&record(0, 0x0040));
+        buf.extend_from_slice(&record(1 << 14, 0x0100)); // bit 16 set => 0x10100
+        buf.extend_from_slice(&record(0, 0x0080));
+        let expected = 12 + 16 * 3 + 4 * 12 + 2 * 0x10100 + 256 + 4;
+        // Repeated calls exercise the thread-local scratch reuse path.
+        assert_eq!(super::packed_indices(buf.as_ptr() as u64), expected);
+        assert_eq!(super::packed_indices(buf.as_ptr() as u64), expected);
+        assert_eq!(super::packed_indices(0), 0);
     }
 }
