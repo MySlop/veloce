@@ -50,7 +50,8 @@ All measurements below were captured with **Perflog v3** during continuous real-
 
 | Metric | Round 3 Baseline (`1488×832` DLSS Balanced) | Round 4 Current (`1712×960` DLSS Quality — +32% render pixels) | Change |
 |---|---:|---:|---|
-| **Measured World Session** | 77 full min (`141,799` frames) | **109 full min (`201,400` frames)** | 2-hour continuous run |
+| **Measured World Session** | 77 full min (`141,799` frames) | **109 full min (`201,400` frames)** | 2-hour continuous run, **0 crashes** |
+| **Memory Footprint (Peak VRAM / Shared)** | `10.6 GB` VRAM / `0.8 GB` shared | **`10.6–11.3 GB` VRAM / `0.9 GB` shared** | `0` VRAM spill events (`stream_budget = 4500`) |
 | **Average / Median FPS** | `29.59` / `29.90` | **`29.36`** / **`29.90`** | Holds 30 FPS cap even at DLSS Quality |
 | **1% Low FPS (avg)** | `25.59` | **`25.33`** | Stable at +32% higher render res |
 | **GPU Utilization (`gpu_busy`)** | `73.3%` avg (dense city `77–88%`) | **`80.9%` avg (dense city `95–98%`)** | CPU starvation eliminated |
@@ -146,6 +147,13 @@ Place these beside `larp.exe` (or point the corresponding `LARP_*` variables to 
 - **NVIDIA Shader Heap Profile (once, Admin PowerShell):**
   ```powershell
   .\bin\larp.exe nv-profile --mb 2048   # use --mb 1024 on 8–10 GB GPUs
+  ```
+- **Example Direct Launch (with user-supplied files):**
+  ```powershell
+  $env:LARP_LOG_PERF     = "1"
+  $env:LARP_SWAP_BUFFERS = "3"
+  $env:LARP_DLSS_PATH    = "C:\path\to\dlss"
+  .\target\release\larp.exe run "C:\path\to\game_scarlett_master.exe" --execute --console series-x
   ```
 
 ### Documentation
