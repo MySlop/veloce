@@ -19,8 +19,6 @@
 //!   (preventing write-after-read into host-readable shadow memory while the
 //!   prefix is still executing on the GPU).
 
-use std::collections::{HashMap, HashSet};
-
 use crate::object::This;
 
 /// Number of target groups for a large submission (2 groups -> single cut at 50%
@@ -60,7 +58,7 @@ struct Summary {
     title_writes: Vec<(usize, usize)>,
     /// Non-carded `Shadow` pointers refreshed in this list (cannot be refreshed
     /// again in a later group while the earlier group is still reading them).
-    non_carded_refreshes: HashSet<usize>,
+    non_carded_refreshes: Vec<usize>,
 }
 
 fn summary(
@@ -104,8 +102,8 @@ fn summary(
                     let (pa, pb) = page_align(from, to);
                     let mine = std::sync::Arc::as_ptr(copy) as usize;
                     s.reads.push((mine, pa, pb, K_REFRESH));
-                    if !copy.carded() {
-                        s.non_carded_refreshes.insert(mine);
+                    if !copy.carded() && !s.non_carded_refreshes.contains(&mine) {
+                        s.non_carded_refreshes.push(mine);
                     }
                     if matches!(step, Step::Refresh(..))
                         && let Some((w, by)) = line
@@ -141,7 +139,7 @@ struct Prefix {
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
     read: Vec<(usize, usize)>,
-    non_carded_refreshes: HashSet<usize>,
+    non_carded_refreshes: Vec<usize>,
 }
 
 impl Prefix {
@@ -149,8 +147,22 @@ impl Prefix {
         super::join_ranges(&mut self.written, s.writes.iter().map(|&(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut self.by_copy, s.writes.iter().copied());
         super::join_ranges(&mut self.read, s.reads.iter().map(|&(_, a, b, _)| (a, b)));
-        self.non_carded_refreshes.extend(s.non_carded_refreshes.iter().copied());
+        for &copy in &s.non_carded_refreshes {
+            if !self.non_carded_refreshes.contains(&copy) {
+                self.non_carded_refreshes.push(copy);
+            }
+        }
     }
+}
+
+/// Whether `[from, to)` of `copy` overlaps a prefix write belonging to `copy`
+/// itself.
+fn touches_same(by_copy: &[(usize, usize, usize)], copy: usize, from: usize, to: usize) -> bool {
+    copy != 0
+        && from < to
+        && by_copy
+            .iter()
+            .any(|&(owner, a, b)| owner == copy && a < to && b > from)
 }
 
 /// Returns `true` if `rest` is closed against `p` (safe to cut before `rest`).
@@ -172,29 +184,33 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
     if p.written.is_empty() {
         return true;
     }
-    // Page-aligned per-shadow refresh envelopes across the suffix, so a
-    // disjoint suffix pair of refreshes of one shadow cannot re-upload the
-    // bytes a prefix GPU write produced between them.
-    let mut envelopes: HashMap<usize, (usize, usize, usize)> = HashMap::new();
+    // Page-aligned per-shadow refresh envelopes across the suffix (`(copy, min, max, count)`),
+    // matching `Batch::add`'s `[min(from), max(to)]` widening.
+    // - Cross-copy (`touches_other`): any suffix refresh envelope meeting a
+    //   prefix write of *another* shadow or read-back blocks the cut.
+    // - Same-copy (`touches_same`): a single same-copy refresh is safe, but a
+    //   *widened* envelope (`count > 1`) spanning across a prefix `GpuWrite` of
+    //   that same shadow would cause `Batch::update` to re-upload the intermediate
+    //   stale host page over the bytes the prefix GPU write just produced.
+    let mut envelopes: Vec<(usize, usize, usize, usize)> = Vec::new();
     for s in rest {
         for &(copy, a, b, kind) in &s.reads {
-            if kind != K_REFRESH || copy == 0 {
-                continue;
+            if kind == K_REFRESH {
+                if let Some(entry) = envelopes.iter_mut().find(|e| e.0 == copy) {
+                    entry.1 = entry.1.min(a);
+                    entry.2 = entry.2.max(b);
+                    entry.3 += 1;
+                } else {
+                    envelopes.push((copy, a, b, 1));
+                }
             }
-            envelopes
-                .entry(copy)
-                .and_modify(|e| {
-                    e.0 = e.0.min(a);
-                    e.1 = e.1.max(b);
-                    e.2 += 1;
-                })
-                .or_insert((a, b, 1));
         }
     }
-    for (copy, (ea, eb, count)) in envelopes {
-        if super::touches_other(&p.written, &p.by_copy, copy, ea, eb)
-            || (count > 1 && super::touches(&p.written, ea, eb))
-        {
+    for &(copy, ea, eb, count) in &envelopes {
+        if super::touches_other(&p.written, &p.by_copy, copy, ea, eb) {
+            return false;
+        }
+        if count > 1 && touches_same(&p.by_copy, copy, ea, eb) {
             return false;
         }
     }
@@ -246,37 +262,69 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     bounds
 }
 
+/// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
+/// reaches `MIN_WEIGHT`, stopping as soon as the threshold is crossed so small
+/// submissions skip cloning `line` and allocating per-list `Summary` vectors.
+fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
+    let mut weight = 0u64;
+    for group in hosts {
+        for h in group {
+            let d = h.deferred();
+            weight += 1 + d.copies.len() as u64;
+            if weight >= MIN_WEIGHT {
+                return true;
+            }
+            for step in &d.copies {
+                match step {
+                    &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
+                        weight += (len >> 16) as u64;
+                        if weight >= MIN_WEIGHT {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
 /// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
+    host.send_late(queue, |submitted| execute_locked(host, submitted, lists, queue));
+}
+
+fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], queue: usize) -> usize {
     let n = lists.len();
-    host.sweep(true);
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-    let bounds = if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
-        vec![0, n]
-    } else {
-        let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-        let (written, by_copy) = {
-            let line = super::line();
-            (line.written.clone(), line.by_copy.clone())
-        };
-        let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
-        plan_bounds(&sums)
+    if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+        let (taken, order) = crate::list::detach(lists);
+        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+    }
+    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    if !reaches_min_weight(&hosts) {
+        drop(hosts);
+        let (taken, order) = crate::list::detach(lists);
+        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+    }
+    let (written, by_copy) = {
+        let line = super::line();
+        (line.written.clone(), line.by_copy.clone())
     };
-    let mut sent_lists = 0usize;
+    let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+    let bounds = plan_bounds(&sums);
+    let mut total_lists = 0;
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
-        sent_lists += host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        total_lists += host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
-    drop(submitted);
-    if sent_lists > 0 && queue == crate::queues::GRAPHICS {
-        crate::dlssfg::graphics_submitted(host, sent_lists);
-    }
+    total_lists
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{K_COPY, K_REFRESH, Prefix, Summary, is_cut_safe, page_align, plan_bounds};
+    use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds};
 
     #[test]
     fn splits_independent_heavy_lists_into_groups() {
@@ -324,32 +372,44 @@ mod tests {
         let mut sums4: Vec<Summary> = (0..4)
             .map(|_| Summary { weight: 32, ..Default::default() })
             .collect();
-        sums4[0].non_carded_refreshes.insert(0xCCC);
-        sums4[3].non_carded_refreshes.insert(0xCCC);
+        sums4[0].non_carded_refreshes.push(0xCCC);
+        sums4[3].non_carded_refreshes.push(0xCCC);
         assert_eq!(plan_bounds(&sums4), vec![0, 4]);
     }
 
     #[test]
     fn refuses_cut_when_disjoint_suffix_refreshes_envelope_covers_prefix_write() {
-        // Prefix: GPU writes S in [0x40000..0x50000).
-        // Suffix list 1: refresh S at [0x30000..0x31000)
-        // Suffix list 2: refresh S at [0x60000..0x61000)
-        // Individually neither suffix refresh touches the prefix write, but the
-        // batch's per-shadow envelope is [0x30000..0x61000), which contains
-        // [0x40000..0x50000): uploading the envelope would overwrite the fresh
-        // GPU-written bytes with stale host copies. The cut at j=1 must be refused.
-        let mut sums: Vec<Summary> = vec![
-            Summary { weight: 64, ..Default::default() },
-            Summary { weight: 32, ..Default::default() },
-            Summary { weight: 32, ..Default::default() },
-        ];
+        // Kronik19's exact same-copy envelope case:
+        // - Prefix list 0: Step::GpuWrite(S, 0x40000..0x50000)
+        // - Suffix list 2: Step::Refresh(S, 0x30000..0x31000) and Step::Refresh(S, 0x60000..0x61000)
+        // Neither suffix refresh touches [0x40000..0x50000) on its own, but
+        // `Batch::add` widens S's refresh to [0x30000..0x61000), which covers
+        // the prefix write. Both cuts before list 2 (`j = 1` and `j = 2`) must
+        // be refused.
+        let mut sums: Vec<Summary> = (0..3)
+            .map(|_| Summary { weight: 32, ..Default::default() })
+            .collect();
         sums[0].writes.push((0xAAA, 0x40000, 0x50000));
         sums[1].reads.push((0xAAA, 0x30000, 0x31000, K_REFRESH));
+        sums[2].reads.push((0xAAA, 0x30000, 0x31000, K_REFRESH));
         sums[2].reads.push((0xAAA, 0x60000, 0x61000, K_REFRESH));
-        let mut prefix = Prefix::default();
-        prefix.take(&sums[0]);
-        assert!(!is_cut_safe(&prefix, &sums[1..]));
-        // `plan_bounds` refuses the cut at j=1 (keeping sums[0] and sums[1] together).
-        assert!(!plan_bounds(&sums).contains(&1));
+
+        let mut p1 = super::Prefix::default();
+        p1.take(&sums[0]);
+        assert!(!super::is_cut_safe(&p1, &sums[1..]));
+
+        p1.take(&sums[1]);
+        assert!(!super::is_cut_safe(&p1, &sums[2..]));
+        assert_eq!(plan_bounds(&sums), vec![0, 3]);
+
+        // Cross-copy envelope case: S_a written in prefix at [0x40000..0x50000),
+        // S_b refreshed in suffix at [0x30000..0x31000) and [0x60000..0x61000).
+        let mut cross: Vec<Summary> = (0..2)
+            .map(|_| Summary { weight: 64, ..Default::default() })
+            .collect();
+        cross[0].writes.push((0xAAA, 0x40000, 0x50000));
+        cross[1].reads.push((0xBBB, 0x30000, 0x31000, K_REFRESH));
+        cross[1].reads.push((0xBBB, 0x60000, 0x61000, K_REFRESH));
+        assert_eq!(plan_bounds(&cross), vec![0, 2]);
     }
 }
