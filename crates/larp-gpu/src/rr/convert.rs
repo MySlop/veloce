@@ -59,7 +59,7 @@ impl Kinds {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
+#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -71,6 +71,7 @@ cbuffer Constants : register(b0) {
     float scale_y;
     float3 back;
     uint flags;
+    float pre_exposure;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
@@ -144,15 +145,20 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
     hit_out[id.xy] = hit_distance;
-    if ((flags & 4u) != 0u) {
-        float3 c = color_in[id.xy].rgb;
-        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
-    }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
+    if ((flags & 4u) != 0u) {
+        float3 c = color_in[id.xy].rgb;
+        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+        float exposed_luma = dot(safe, float3(0.2126, 0.7152, 0.0722)) / max(pre_exposure, 1e-4);
+        float albedo_luma = dot(saturate(albedo), float3(0.2126, 0.7152, 0.0722));
+        // Only flag extreme HDR emissives (neon, headlights, fire) so sunlit diffuse
+        // surfaces and shadow penumbras never reject temporal history.
+        float emissive_ratio = exposed_luma / max(albedo_luma, 0.05);
+        float emissive_gate = saturate((emissive_ratio - 24.0) / 16.0);
+        reactive_out[id.xy] = saturate((exposed_luma - 12.0) / 24.0) * emissive_gate * 0.75;
+    }
     if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
@@ -422,7 +428,13 @@ fn make_views(
     }
 }
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: Option<HitKind>, reactive: bool) -> [u32; 16] {
+fn constants(
+    render: [u32; 2],
+    view: Option<super::View>,
+    hit: Option<HitKind>,
+    reactive: bool,
+    pre_exposure: f32,
+) -> [u32; 17] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
     let hit_mode = match hit {
         None => 0u32,
@@ -430,7 +442,26 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: Option<HitKind>, 
         Some(HitKind::HalfResSignedMiss) => 2u32,
     };
     let flags = hit_mode | (u32::from(reactive) << 2);
-    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
+    let exposure = if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 };
+    let mut words = [
+        render[0],
+        render[1],
+        NOV.to_bits(),
+        u32::from(camera.is_some()),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        flags,
+        exposure.to_bits(),
+    ];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
             words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
@@ -456,6 +487,7 @@ pub(super) fn record(
     hit: Option<(&ID3D12Resource, HitKind)>,
     color: Option<&ID3D12Resource>,
     view: Option<super::View>,
+    pre_exposure: f32,
 ) -> Result<[ID3D12Resource; 5], String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
@@ -468,7 +500,7 @@ pub(super) fn record(
     };
     let heap = make_views(&host.device, inputs, hit_res, color, &outputs)
         .map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let words = constants(render, view, hit_kind, color.is_some());
+    let words = constants(render, view, hit_kind, color.is_some(), pre_exposure);
     for tex in &outputs {
         list.keep(tex);
     }
@@ -481,7 +513,7 @@ pub(super) fn record(
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.list.SetComputeRootSignature(&made.root);
         list.list.SetPipelineState(&made.pso);
-        list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        list.list.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
@@ -537,13 +569,16 @@ mod tests {
 
     #[test]
     fn constants_encode_hit_modes_and_reactive_flag_cleanly() {
-        assert_eq!(constants([1488, 832], None, None, false)[15], 0);
-        assert_eq!(constants([1488, 832], None, Some(HitKind::FullResSigned), false)[15], 1);
-        assert_eq!(constants([1488, 832], None, Some(HitKind::HalfResSignedMiss), false)[15], 2);
-        assert_eq!(constants([1488, 832], None, Some(HitKind::FullResSigned), true)[15], 5);
-        assert_eq!(constants([1488, 832], None, Some(HitKind::HalfResSignedMiss), true)[15], 6);
+        assert_eq!(constants([1488, 832], None, None, false, 1.0)[15], 0);
+        assert_eq!(constants([1488, 832], None, Some(HitKind::FullResSigned), false, 1.0)[15], 1);
+        assert_eq!(constants([1488, 832], None, Some(HitKind::HalfResSignedMiss), false, 1.0)[15], 2);
+        assert_eq!(constants([1488, 832], None, Some(HitKind::FullResSigned), true, 2.5)[15], 5);
+        assert_eq!(constants([1488, 832], None, Some(HitKind::FullResSigned), true, 2.5)[16], 2.5f32.to_bits());
+        assert_eq!(constants([1488, 832], None, Some(HitKind::HalfResSignedMiss), true, 0.0)[16], 1.0f32.to_bits());
+        assert_eq!(constants([1488, 832], None, Some(HitKind::HalfResSignedMiss), true, f32::NAN)[16], 1.0f32.to_bits());
         assert_eq!(concrete_float_format(DXGI_FORMAT_R16G16B16A16_TYPELESS), DXGI_FORMAT_R16G16B16A16_FLOAT);
         assert_eq!(concrete_float_format(DXGI_FORMAT_R16G16_TYPELESS), DXGI_FORMAT_R16G16_FLOAT);
+        assert!(SOURCE.contains("emissive_ratio"));
     }
 
     #[test]

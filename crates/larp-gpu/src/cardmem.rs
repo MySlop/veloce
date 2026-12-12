@@ -43,7 +43,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -100,6 +100,7 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 pub fn ask(budget: Option<u64>) {
     ASKED.store(budget.unwrap_or(0), Relaxed);
     VRAM_TIER.store(TIER_UNINIT, Relaxed);
+    cache_figures(None, 0);
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
     }
@@ -162,6 +163,30 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
+/// Lock-free snapshot of the latest [`look`] figures so hot-path checks
+/// ([`may_grow`]) never acquire [`LOOK`]. `CACHED_BUDGET == 0` means no valid
+/// sample has been cached yet.
+static CACHED_USED: AtomicU64 = AtomicU64::new(0);
+static CACHED_TARGET: AtomicU64 = AtomicU64::new(0);
+static CACHED_BUDGET: AtomicU64 = AtomicU64::new(0);
+static CACHED_HEAPS: AtomicU64 = AtomicU64::new(0);
+
+fn cache_figures(figures: Option<Figures>, heaps: u64) {
+    if let Some(f) = figures {
+        CACHED_USED.store(f.used, Relaxed);
+        CACHED_TARGET.store(f.target(), Relaxed);
+        CACHED_HEAPS.store(heaps, Relaxed);
+        // Release pairs with Acquire in `may_grow` so readers seeing a non-zero
+        // budget observe the corresponding used/target/heaps values.
+        CACHED_BUDGET.store(f.budget, Release);
+    } else {
+        CACHED_BUDGET.store(0, Release);
+        CACHED_USED.store(0, Relaxed);
+        CACHED_TARGET.store(0, Relaxed);
+        CACHED_HEAPS.store(0, Relaxed);
+    }
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
@@ -189,6 +214,7 @@ fn look() -> (Option<Figures>, u64) {
         f
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+    cache_figures(l.figures, l.heaps);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -298,13 +324,19 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
     pub(crate) level: u32,
-    /// Frames in a row under pressure, and calm.
+    /// Frames in a row with pool refusals (`s.refused > 0`).
     hot: u32,
+    /// Frames in a row with `s.card_over && self.level < CARD_OVER_MOST`.
+    card_hot: u32,
+    /// Frames in a row calm (neither pressed nor holding).
     calm: u32,
     /// Lowerings undone soon after, which lengthen the calm asked for.
     bounces: u32,
     /// Frames since the last lowering (saturating).
     since_lower: u32,
+    /// Frames since the last raise (saturating), gating `card_over` raises
+    /// behind [`POST_RAISE_COOLDOWN`].
+    since_raise: u32,
 }
 
 /// One frame's figures for [`Pressure::step`].
@@ -323,6 +355,13 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
+/// Consecutive frames over the VRAM target required before raising pressure
+/// due to `card_over` alone (avoids transient spikes triggering mip thinning).
+const CARD_OVER_RAISE_FRAMES: u32 = 45;
+/// Cooldown frames after any raise before another `card_over` raise is
+/// permitted (gives streaming jobs time to shed VRAM; `refused > 0` still
+/// raises immediately in [`RAISE_FRAMES`]).
+const POST_RAISE_COOLDOWN: u32 = 180;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
@@ -334,23 +373,54 @@ impl Default for Pressure {
 }
 
 impl Pressure {
-    /// At level 0, with no lowering behind it.
-    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+    /// At level 0, with no lowering or raise behind it.
+    const NEW: Pressure = Pressure {
+        level: 0,
+        hot: 0,
+        card_hot: 0,
+        calm: 0,
+        bounces: 0,
+        since_lower: u32::MAX,
+        since_raise: u32::MAX,
+    };
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+        let changed = self.step_inner(s);
+        crate::perflog::note_thin_level(u64::from(self.level));
+        changed
+    }
+
+    fn step_inner(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
+        self.since_raise = self.since_raise.saturating_add(1);
         // The card past its target raises only to CARD_OVER_MOST and holds
         // there: much of its use is no streamed texture's (the runtime's,
         // the title's targets and geometry), and thinning the near ones for
         // it would leave them blurred for good. Refusals raise to the top.
+        let refused_pressed = s.refused > 0;
         let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
-        let pressed = s.refused > 0 || card_pressed;
-        if pressed {
+        if refused_pressed || card_pressed {
             self.calm = 0;
-            self.hot += 1;
-            if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
+            if refused_pressed {
+                self.hot += 1;
+            } else {
                 self.hot = 0;
+            }
+            if card_pressed {
+                self.card_hot += 1;
+            } else {
+                self.card_hot = 0;
+            }
+            let raise_refused = refused_pressed && self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE;
+            let raise_card = card_pressed
+                && self.card_hot >= CARD_OVER_RAISE_FRAMES
+                && self.since_raise >= POST_RAISE_COOLDOWN
+                && self.level < CARD_OVER_MOST;
+            if raise_refused || raise_card {
+                self.hot = 0;
+                self.card_hot = 0;
+                self.since_raise = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
@@ -360,6 +430,7 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
+        self.card_hot = 0;
         if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
             // Full but taking what it asks: hold.
             self.calm = 0;
@@ -414,6 +485,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        crate::perflog::note_thin_level(u64::from(level));
         tracing::info!(
             level,
             pool_mb = used >> 20,
@@ -445,13 +517,28 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Whether the streamed textures' heaps may grow by `bytes`: the use, with
+#[inline]
+fn may_grow_with(used: u64, target: u64, at_look: u64, current_heaps: u64, extra: u64) -> bool {
+    let grown = current_heaps.saturating_sub(at_look);
+    used.saturating_add(grown).saturating_add(extra) <= target
+}
+
+/// Whether the streamed textures' heaps may grow by `extra`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
-pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+///
+/// Lock-free on the hot path: reads the atomic snapshot cached by [`look`]
+/// without acquiring [`LOOK`].
+pub(crate) fn may_grow(extra: u64) -> bool {
+    let budget = CACHED_BUDGET.load(Acquire);
+    let (used, target, at_look) = if budget != 0 {
+        (CACHED_USED.load(Relaxed), CACHED_TARGET.load(Relaxed), CACHED_HEAPS.load(Relaxed))
+    } else {
+        let (Some(f), at_look) = look() else { return true };
+        (f.used, f.target(), at_look)
+    };
+    let current_heaps = crate::texheap::bytes().map_or(at_look, |[heaps, _]| heaps);
+    may_grow_with(used, target, at_look, current_heaps, extra)
 }
 
 /// Coarse VRAM tier used by placed-buffer heap sizing (`crate::heaps`).
@@ -904,9 +991,73 @@ mod tests {
         assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
-        // The card past its target presses as refusals do.
+        // The card past its target uses the longer `CARD_OVER_RAISE_FRAMES` threshold.
         let mut q = Pressure::default();
-        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+        assert!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES).is_empty());
+        assert_eq!(
+            run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, CARD_OVER_RAISE_FRAMES - RAISE_FRAMES),
+            [1]
+        );
+    }
+
+    #[test]
+    fn card_over_requires_45_frames_and_180_frame_post_raise_cooldown() {
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        let mut p = Pressure::default();
+        // 44 frames over target is not enough; 45th frame raises to level 1.
+        assert!(run(&mut p, OVER, CARD_OVER_RAISE_FRAMES - 1).is_empty());
+        assert_eq!(run(&mut p, OVER, 1), [1]);
+
+        // Post-raise cooldown blocks another `card_over` raise for 179 frames,
+        // then allows level 2 on the 180th frame of sustained pressure.
+        assert!(run(&mut p, OVER, POST_RAISE_COOLDOWN - 1).is_empty());
+        assert_eq!(run(&mut p, OVER, 1), [2]);
+
+        // Transient spikes shorter than `CARD_OVER_RAISE_FRAMES` never raise.
+        let mut q = Pressure::default();
+        assert!(run(&mut q, OVER, CARD_OVER_RAISE_FRAMES - 1).is_empty());
+        assert!(run(&mut q, CALM, 1).is_empty());
+        assert!(run(&mut q, OVER, CARD_OVER_RAISE_FRAMES - 1).is_empty());
+        assert_eq!(q.level, 0);
+
+        // Pool refusals bypass `POST_RAISE_COOLDOWN` and still raise in `RAISE_FRAMES`.
+        let mut r = Pressure::default();
+        assert_eq!(run(&mut r, OVER, CARD_OVER_RAISE_FRAMES), [1]);
+        assert!(run(&mut r, PRESSED, RAISE_FRAMES - 1).is_empty());
+        assert_eq!(run(&mut r, PRESSED, 1), [2]);
+
+        // After a refusal-triggered raise, a subsequent `card_over` raise still
+        // respects `POST_RAISE_COOLDOWN`.
+        let mut s = Pressure::default();
+        assert_eq!(run(&mut s, PRESSED, RAISE_FRAMES), [1]);
+        assert!(run(&mut s, OVER, POST_RAISE_COOLDOWN - 1).is_empty());
+        assert_eq!(run(&mut s, OVER, 1), [2]);
+    }
+
+    #[test]
+    fn may_grow_reads_lock_free_cached_figures() {
+        let budget = 10 << 30;
+        let f = Figures { budget, system: budget, used: 8 << 30 };
+        let headroom = f.target() - f.used;
+
+        // Pure helper checks including heap growth delta and overflow safety.
+        assert!(may_grow_with(f.used, f.target(), 100 << 20, 100 << 20, headroom));
+        assert!(!may_grow_with(f.used, f.target(), 100 << 20, 100 << 20, headroom + 1));
+        assert!(may_grow_with(f.used, f.target(), 100 << 20, 164 << 20, headroom - (64 << 20)));
+        assert!(!may_grow_with(f.used, f.target(), 100 << 20, 164 << 20, headroom - (64 << 20) + 1));
+        assert!(!may_grow_with(f.used, f.target(), 0, 0, u64::MAX));
+
+        // Hold `LOOK` on this thread while calling `may_grow` to prove the hot
+        // path never acquires `LOOK` (and serialize against any parallel `look`).
+        let guard = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = (guard.figures, guard.heaps);
+        let cur_heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+        cache_figures(Some(f), cur_heaps);
+        assert!(may_grow(headroom));
+        assert!(!may_grow(headroom + 1));
+        assert!(!may_grow(u64::MAX));
+        cache_figures(prev.0, prev.1);
+        drop(guard);
     }
 
     #[test]

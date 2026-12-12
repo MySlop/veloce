@@ -10,26 +10,42 @@
 //! cores of a faster class.
 //!
 //! `LARP_CORES` says what is done:
-//! - `fast`, the default: the threads that run the title are bound to the
-//!   host's better cores ([`better`]), with the layer's threads that do a
-//!   frame's work beside them, and the title's masks are not passed on: the
-//!   host's scheduler spreads those threads over those cores. Every other
-//!   thread runs on all the processors the process was started with, so
-//!   that compiles and writes do not take processors from the title's
-//!   threads while the others idle: the layer's pipeline workers, its
-//!   writers and watchers, the emulated console units (storage, XMA), and
-//!   the host libraries' threads (the host D3D12's, the card driver's, the
-//!   host's thread pool). The process itself is not bound: a thread's mask
-//!   must lie inside its process's. A new thread starts with its process's
-//!   mask, not its creator's (on Windows; Wine's server does the same), so
-//!   each thread is bound by itself, before it runs anything of its own:
+//! - `fast`, the default: on asymmetric CPUs (hybrid P/E cores or X3D V-Cache),
+//!   the threads that run the title are bound to the host's better cores
+//!   ([`topology`]), with the layer's threads that do a frame's work beside
+//!   them, while pure-background workers are isolated to the remaining cores
+//!   (`LARP_BG_CORES=free` opts out). On symmetric multi-CCD CPUs whose L3
+//!   domains each hold at least 16 logical processors (e.g. 5950X/7950X/9950X),
+//!   `fast` automatically activates asymmetric dual-CCD `split` (below); on
+//!   smaller symmetric multi-CCD parts (e.g. 5900X/7900X, 12T/CCD) or uniform
+//!   single-CCD CPUs, nothing is bound.
+//! - `split`: asymmetric dual-CCD split — binds ONLY the hot GPU recording /
+//!   submit / relay cluster (Subrender workers, Render thread, `title: submits`,
+//!   and layer frame threads via `larp_gpu::on_frame_thread`) onto CCD0,
+//!   isolates pure-background workers (`dstorage`, XMA decoder, and layer
+//!   background threads via `larp_gpu::on_background_thread`) onto CCD1, and
+//!   leaves the title's job workers, main/update, and audio threads unbound
+//!   across all cores (avoiding #1802's CCD0 starvation).
+//! - `all` / `fast-unbound`: as `fast`, but leaves symmetric multi-CCD CPUs
+//!   completely unbound instead of activating dual-CCD `split`.
+//! - `ccd`: as `fast`, but on a symmetric multi-CCD CPU all title and frame
+//!   threads are bound to the first CCD that holds all of the console's
+//!   processors (the placement of #1223, for CPU-bound runs that gain from one
+//!   shared cache).
+//!
+//!   The process itself is not bound: a thread's mask must lie inside its
+//!   process's. A new thread starts with its process's mask, not its creator's
+//!   (on Windows; Wine's server does the same), so each thread is bound by
+//!   itself, before it runs anything of its own:
 //!   - the title's main thread first thing (`spawn_main`'s start, [`title_thread`]);
 //!   - every thread a title image creates: the title's `CreateThread` is
 //!     this module's, which creates it suspended and binds it ([`CreateThread`]);
 //!   - the layer's threads that run title code (the task queues' workers,
 //!     delayed deliveries and completions, input callbacks, suspend
 //!     routines) as each starts ([`title_thread`]);
-//!   - the layer's frame threads as each starts (`larp_gpu::on_frame_thread`).
+//!   - the layer's frame threads as each starts (`larp_gpu::on_frame_thread`);
+//!   - the layer's pure-background threads as each starts
+//!     (`larp_gpu::on_background_thread`).
 //!
 //!   A mask a title image gives a thread with `SetThreadAffinityMask` (the
 //!   video library's, for its own threads: one console processor) is not
@@ -38,14 +54,7 @@
 //!
 //!   A thread the card driver starts from the host's own side under Proton
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
-//!   all of the process's processors unless a bound thread created it. A host
-//!   whose cores are all alike to the process binds nothing. A CPU whose
-//!   fastest cores sit under several third-level caches of one size (a
-//!   symmetric multi-CCD part) counts as all alike: binding the title to one
-//!   CCD gave more long frames while streaming (#1802).
-//! - `ccd`: as `fast`, but on such a CPU the title's threads are bound to the
-//!   first CCD that holds all of the console's processors (the placement of
-//!   #1223, for CPU-bound runs that gain from one shared cache).
+//!   all of the process's processors unless a bound thread created it.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -178,20 +187,16 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     Ok(found)
 }
 
-/// The processors under the largest L3 cache(s), restricted to the fastest core class.
-///
-/// On symmetric multi-CCD CPUs the equally sized L3 domains are unioned (the
-/// cores are all alike), unless `one_domain` (`LARP_CORES=ccd`): then the
-/// lowest-numbered domain is picked when it can provide all console
-/// processors; otherwise the union is kept.
-fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64 {
-    let largest = caches
+/// Unique L3 domains of the largest L3 cache size overlapping `fast`, ordered
+/// by lowest logical processor index.
+fn largest_l3_domains(caches: &[(u64, u64)], fast: u64) -> Vec<u64> {
+    let Some(largest) = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
         .map(|(size, _)| *size)
-        .max();
-    let Some(largest) = largest else {
-        return 0;
+        .max()
+    else {
+        return Vec::new();
     };
     let mut masks: Vec<u64> = caches
         .iter()
@@ -201,6 +206,20 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    masks
+}
+
+/// The processors under the largest L3 cache(s), restricted to the fastest core class.
+///
+/// On symmetric multi-CCD CPUs the equally sized L3 domains are unioned (the
+/// cores are all alike), unless `one_domain` (`LARP_CORES=ccd`): then the
+/// lowest-numbered domain is picked when it can provide all console
+/// processors; otherwise the union is kept.
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64 {
+    let masks = largest_l3_domains(caches, fast);
+    if masks.is_empty() {
+        return 0;
+    }
     if one_domain
         && masks.len() > 1
         && let Some(mask) = masks
@@ -213,12 +232,72 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
-/// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where cache
-/// sizes differ (or, with `LARP_CORES=ccd`, one sufficiently large domain
-/// when equal-sized L3 caches span multiple CCDs); otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+/// Minimum logical processors in a single symmetric L3 domain before
+/// asymmetric dual-CCD split (`Mode::Split`, and default `Mode::Fast` on
+/// symmetric multi-CCD CPUs) pins the ~12–13 hot GPU cluster threads onto CCD0.
+/// 16-core dual-CCD CPUs (5950X/7950X/9950X: 16T/CCD) activate split;
+/// 12-core dual-CCD CPUs (5900X/7900X: 12T/CCD) stay unbound.
+const SPLIT_MIN_DOMAIN_CPUS: u32 = 16;
+
+/// Resolved processor masks for this host and `LARP_CORES` mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Masks {
+    /// General title threads (main/update, job workers, audio, xasync).
+    /// `None` under dual-CCD split so title jobs run unbound across all cores.
+    title: Option<usize>,
+    /// Hot GPU cluster: Subrender workers, Render thread, `title: submits`,
+    /// and layer frame threads (`larp-relay`, `larp-land`, `larp-textures-0`,
+    /// `larp-wide-*`, etc.).
+    hot: Option<usize>,
+    /// Pure-background cluster: `dstorage`, XMA decoder, and layer background
+    /// threads (`larp-pipelines-*`, `larp-pipeline-blobs`, `larp-reaper`,
+    /// `larp-textures-1..3`, `larp-perflog`).
+    bg: Option<usize>,
+    /// Whether asymmetric dual-CCD split is active (`title.is_none()` with
+    /// `hot.is_some()`).
+    split: bool,
+}
+
+impl Masks {
+    const fn none() -> Self {
+        Self { title: None, hot: None, bg: None, split: false }
+    }
+}
+
+fn resolve_masks(mode: Mode, caches: &[(u64, u64)], fast: u64, allowed: u64, bg_free: bool) -> Masks {
+    if !matches!(mode, Mode::Fast | Mode::Split | Mode::Ccd | Mode::FastUnbound) {
+        return Masks::none();
+    }
+    let domains = largest_l3_domains(caches, fast);
+    // Asymmetric dual-CCD split: active under `LARP_CORES=split` and
+    // automatically under default `LARP_CORES=fast` on symmetric multi-CCD
+    // CPUs with >= 2 largest L3 domains and >= 16 logical CPUs in a domain
+    // (5950X/7950X/9950X).
+    if matches!(mode, Mode::Fast | Mode::Split)
+        && domains.len() >= 2
+        && let Some(hot) = domains
+            .iter()
+            .map(|&mask| mask & allowed)
+            .find(|&mask| mask.count_ones() >= SPLIT_MIN_DOMAIN_CPUS)
+        && hot != allowed
+    {
+        let bg = background_mask_for(allowed, hot, bg_free);
+        return Masks { title: None, hot: Some(hot as usize), bg, split: true };
+    }
+    let under = largest_cache_mask(caches, fast, mode == Mode::Ccd);
+    let better = if under & fast != 0 { under & fast } else { fast };
+    let wanted = better & allowed;
+    if wanted == 0 || wanted == allowed {
+        return Masks::none();
+    }
+    let bg = background_mask_for(allowed, wanted, bg_free);
+    Masks { title: Some(wanted as usize), hot: Some(wanted as usize), bg, split: false }
+}
+
+/// The host's fastest-class processor mask and its L3 cache domains
+/// `(size, processor_mask)` overlapping that class. `None` where the host does
+/// not describe its cores or spans multiple processor groups.
+fn topology() -> Option<(u64, Vec<(u64, u64)>)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -233,16 +312,22 @@ fn better() -> Option<u64> {
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
         .collect();
-    let under = largest_cache_mask(&caches, fast, mode() == Mode::Ccd);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    Some((fast, caches))
 }
 
 /// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Fast,
-    /// `fast`, with one CCD picked on a symmetric multi-CCD CPU.
+    /// Dual-CCD asymmetric split: hot GPU recording/submit/relay cluster on
+    /// CCD0, pure-background workers on CCD1, general title jobs unbound.
+    Split,
+    /// `fast`, with all title + frame threads pinned to one CCD on a symmetric
+    /// multi-CCD CPU.
     Ccd,
+    /// `fast` without automatic dual-CCD split on symmetric multi-CCD CPUs
+    /// (`LARP_CORES=all` / `LARP_CORES=fast-unbound`).
+    FastUnbound,
     Title,
     Free,
 }
@@ -259,32 +344,42 @@ fn mode() -> Mode {
     })
 }
 
-/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
-/// reads it: anything else is [`Mode::Fast`].
+/// `LARP_CORES` (`fast`, `split`, `ccd`, `all`, `fast-unbound`, `title` or
+/// `free`), as [`larp_core::switch::word_in`] reads it: anything else is
+/// [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "ccd", "title", "free"]) {
+    match larp_core::switch::word_in(
+        "LARP_CORES",
+        value,
+        &["fast", "split", "ccd", "all", "fast-unbound", "title", "free"],
+    ) {
+        Some("split") => Mode::Split,
         Some("ccd") => Mode::Ccd,
+        Some("all" | "fast-unbound") => Mode::FastUnbound,
         Some("title") => Mode::Title,
         Some("free") => Mode::Free,
         _ => Mode::Fast,
     }
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Reads the mode and processor placement masks, and registers frame and
+/// background thread placement hooks with `larp_gpu`. Called once, before any
+/// title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    if hot_bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
+    }
+    if bg_bound_to().is_some() {
+        larp_gpu::on_background_thread(background_thread);
     }
     boost_start();
 }
 
 /// Minimum non-frame logical processors required before isolating background
-/// workers (`dstorage` decompression and XMA audio decoding) away from
-/// [`bound_to`].
+/// workers (`dstorage` decompression, XMA audio decoding, and layer background
+/// threads) away from the hot/frame cores.
 const BG_MIN_CPUS: u32 = 4;
 
 fn background_mask_for(allowed: u64, wanted: u64, bg_free: bool) -> Option<usize> {
@@ -295,64 +390,81 @@ fn background_mask_for(allowed: u64, wanted: u64, bg_free: bool) -> Option<usize
     (other.count_ones() >= BG_MIN_CPUS).then_some(other as usize)
 }
 
-/// The processors for frame-critical threads (`0`) and background worker
-/// threads (`1`), computed once in [`Mode::Fast`].
-fn masks() -> (Option<usize>, Option<usize>) {
-    static MASKS: OnceLock<(Option<usize>, Option<usize>)> = OnceLock::new();
-    *MASKS.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Ccd) { chosen() } else { (None, None) })
+/// The resolved placement masks, computed once.
+fn masks() -> Masks {
+    static MASKS: OnceLock<Masks> = OnceLock::new();
+    *MASKS.get_or_init(|| {
+        if matches!(mode(), Mode::Fast | Mode::Split | Mode::Ccd | Mode::FastUnbound) {
+            chosen()
+        } else {
+            Masks::none()
+        }
+    })
 }
 
-/// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] / [`Mode::Ccd`] the host's
-/// better cores within the process's processors, where they are fewer than
-/// those; otherwise none, and nothing is bound.
-fn bound_to() -> Option<usize> {
-    masks().0
+/// The processors general title threads are bound to: `Some(better)` on
+/// hybrid/X3D or `Mode::Ccd`, and `None` under dual-CCD split (where title
+/// jobs run unbound across all cores) or homogeneous CPUs.
+fn title_bound_to() -> Option<usize> {
+    masks().title
+}
+
+/// The processors the hot GPU cluster (Subrender, Render, `title: submits`,
+/// and layer frame threads) is bound to: CCD0 under dual-CCD split, or the
+/// host's better cores under hybrid/X3D/`Mode::Ccd`.
+fn hot_bound_to() -> Option<usize> {
+    masks().hot
 }
 
 /// The non-frame processors (E-cores on hybrid Intel CPUs, or the secondary
 /// CCD on dual-CCD AMD CPUs) reserved for heavy background workers
-/// (`dstorage` decompression and XMA audio decoding) when at least
-/// [`BG_MIN_CPUS`] logical processors remain outside [`bound_to`]. Opt out
-/// with `LARP_BG_CORES=free`.
+/// (`dstorage` decompression, XMA audio decoding, and layer background threads)
+/// when at least [`BG_MIN_CPUS`] logical processors remain outside the hot
+/// cores. Opt out with `LARP_BG_CORES=free`.
 fn bg_bound_to() -> Option<usize> {
-    masks().1
+    masks().bg
 }
 
-fn chosen() -> (Option<usize>, Option<usize>) {
+fn chosen() -> Masks {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
-        return (None, None);
+        return Masks::none();
     }
-    let Some(better) = better() else {
+    let Some((fast, caches)) = topology() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
-        return (None, None);
+        return Masks::none();
     };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
+    let bg_free = std::env::var("LARP_BG_CORES")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("free"));
+    let resolved = resolve_masks(mode(), &caches, fast, allowed as u64, bg_free);
+    let bg_desc = resolved.bg.map_or_else(|| "free".to_string(), |m| listed(m as u64));
+    if resolved.split {
+        let hot = resolved.hot.unwrap_or(0) as u64;
+        tracing::info!(
+            hot = listed(hot),
+            bg = bg_desc,
+            free = listed(allowed as u64),
+            "thread placement: dual-CCD split active; hot GPU recording/submit cluster on CCD0, background workers on CCD1, title jobs unbound across all cores"
+        );
+    } else if let Some(wanted) = resolved.title {
+        tracing::info!(
+            bound = listed(wanted as u64),
+            bg = bg_desc,
+            free = listed(allowed as u64),
+            "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
+             as each starts; background storage/XMA/layer workers use bg when isolated, and all other threads run on free"
+        );
+    } else {
         tracing::info!(
             processors = listed(allowed as u64),
             "thread placement: the host's cores are all alike to the process; nothing is bound"
         );
-        return (None, None);
     }
-    let bg_free = std::env::var("LARP_BG_CORES")
-        .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("free"));
-    let bg = background_mask_for(allowed as u64, wanted, bg_free);
-    let bg_desc = bg.map_or_else(|| "free".to_string(), |m| listed(m as u64));
-    tracing::info!(
-        bound = listed(wanted),
-        bg = bg_desc,
-        free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; background storage/XMA workers use bg when isolated, and all other threads run on free"
-    );
-    (Some(wanted as usize), bg)
+    resolved
 }
 
 /// Whose a bound thread is.
@@ -366,9 +478,8 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
-fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+/// Binds `thread` to `mask`.
+fn bind_mask(thread: *mut c_void, mask: usize, side: Side) {
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -386,12 +497,15 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
-/// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text), and gives it the console's floating
-/// point mode ([`console_float_mode`]). Called first by such a thread.
+/// Binds the calling thread, one that runs title code, where general title
+/// threads run (the module's text; unbound under dual-CCD split), and gives it
+/// the console's floating point mode ([`console_float_mode`]). Called first by
+/// such a thread.
 pub fn title_thread() {
     console_float_mode();
-    bind(current_thread(), Side::Title);
+    if let Some(mask) = title_bound_to() {
+        bind_mask(current_thread(), mask, Side::Title);
+    }
 }
 
 mod float_mode;
@@ -446,10 +560,12 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
     start(parameter)
 }
 
-/// [`title_thread`] for a thread of the layer's that does a frame's work
-/// (`larp_gpu::on_frame_thread`).
+/// Binds a layer frame thread (`larp_gpu::on_frame_thread`) or `title: submits`
+/// to the hot GPU cluster cores (`hot_bound_to`, CCD0 under dual-CCD split).
 fn frame_thread() {
-    bind(current_thread(), Side::Layer);
+    if let Some(mask) = hot_bound_to() {
+        bind_mask(current_thread(), mask, Side::Layer);
+    }
 }
 
 /// Logical processor count reserved for isolated background workers
@@ -523,26 +639,44 @@ const TRAMPOLINE_RVA: usize = 0x221_5ea0;
 /// to avoid the handle-reuse problem.
 static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<u32, usize>>> = Mutex::new(None);
 
-fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void) {
-    if thread.is_null() || parameter.is_null() {
-        return;
+/// Whether `rva` (build 1.0.2.1) is one of the title's hot GPU recording /
+/// render threads (8 Subrender workers + Render thread) that belong on CCD0
+/// under dual-CCD `Mode::Split`.
+fn is_hot_title_rva(rva: usize) -> bool {
+    matches!(rva, 0x43c_4140 | 0x23c_efb0 | 0x23c_efe0)
+}
+
+fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void) -> Option<usize> {
+    if thread.is_null() {
+        return None;
     }
-    let Some(base) = crate::runtime::main_image() else { return };
-    if (start as usize).wrapping_sub(base) != TRAMPOLINE_RVA {
-        return;
-    }
+    let base = crate::runtime::main_image()?;
+    let start_rva = (start as usize).wrapping_sub(base);
+    let rva = if start_rva == TRAMPOLINE_RVA {
+        if parameter.is_null() {
+            return None;
+        }
+        // SAFETY: the title passes its trampoline parameter struct whose first
+        // pointer-sized field is the real thread entry function pointer.
+        let real_fn = unsafe { (parameter as *const usize).read_unaligned() };
+        real_fn.wrapping_sub(base)
+    } else if is_hot_title_rva(start_rva) {
+        start_rva
+    } else {
+        return None;
+    };
     let tid = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
-    if tid == 0 { return; }
-    let real_fn = unsafe { (parameter as *const usize).read_unaligned() };
-    let rva = real_fn.wrapping_sub(base);
-    let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
-    let m = map.get_or_insert_with(std::collections::HashMap::new);
-    // Cap the map to prevent unbounded growth from thread-ID reuse.
-    // The title creates ~100 threads; 256 is generous headroom.
-    if m.len() >= 256 {
-        m.clear();
+    if tid != 0 {
+        let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
+        let m = map.get_or_insert_with(std::collections::HashMap::new);
+        // Cap the map to prevent unbounded growth from thread-ID reuse.
+        // The title creates ~100 threads; 256 is generous headroom.
+        if m.len() >= 256 {
+            m.clear();
+        }
+        m.insert(tid, rva);
     }
-    m.insert(tid, rva);
+    Some(rva)
 }
 
 /// Adjusts console thread priorities that cause priority inversion on PC:
@@ -648,37 +782,33 @@ pub extern "system" fn CreateThread(
         }
         thread
     };
-    if bound_to().is_none() {
-        if !priority_rewrite_enabled() {
-            return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
-        }
-        // Create suspended so the mapping exists before the thread can call
-        // SetThreadPriority — the one-shot rewrite consumes the entry on
-        // first lookup and would miss if the thread ran first.
-        let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
-        if thread.is_null() {
-            return thread;
-        }
-        record_thread_entry(thread, orig_start, orig_parameter);
-        if !resume_created_thread(
-            thread,
-            flags,
-            |thread| host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread),
-            |thread| {
-                host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
-            },
-        ) {
-            tracing::warn!("thread placement: ResumeThread failed; closing the suspended title thread");
-            return std::ptr::null_mut();
-        }
-        return thread;
+    let title_mask = title_bound_to();
+    let hot_mask = hot_bound_to();
+    let split_hot_only = title_mask.is_none() && hot_mask.is_some();
+    if title_mask.is_none() && !split_hot_only && !priority_rewrite_enabled() {
+        return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
     }
+    // Create suspended so the entry RVA can be inspected (for dual-CCD split
+    // hot-thread pinning and/or priority rewrite) and affinity applied before
+    // the thread runs its first instruction.
     let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
     if thread.is_null() {
         return thread;
     }
-    record_thread_entry(thread, orig_start, orig_parameter);
-    bind(thread, Side::Title);
+    let rva = record_thread_entry(thread, orig_start, orig_parameter);
+    if let Some(mask) = title_mask {
+        bind_mask(thread, mask, Side::Title);
+    } else if let Some(mask) = hot_mask
+        && let Some(rva) = rva
+        && is_hot_title_rva(rva)
+    {
+        bind_mask(thread, mask, Side::Title);
+        tracing::debug!(
+            entry = format_args!("title+{rva:#x}"),
+            hot = listed(mask as u64),
+            "thread placement: hot title GPU thread bound to CCD0"
+        );
+    }
     if !resume_created_thread(
         thread,
         flags,
@@ -693,12 +823,12 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// A title image's mask for a thread: when core placement is active (`fast`,
+/// `split`, `ccd`), not passed on so the title cannot pull a thread off its
+/// assigned cores; in the other modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
+    match hot_bound_to() {
         Some(bound) => {
             SAID.call_once(|| {
                 tracing::debug!(
@@ -952,8 +1082,8 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, largest_cache_mask, parse_mode,
-        resume_created_thread,
+        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Masks, Mode, is_hot_title_rva, largest_cache_mask,
+        parse_mode, resolve_masks, resume_created_thread,
     };
     use std::ffi::c_void;
     use std::ffi::OsStr;
@@ -974,6 +1104,11 @@ mod tests {
         assert_eq!(mode(" Title\r"), Mode::Title);
         assert_eq!(mode("ccd"), Mode::Ccd);
         assert_eq!(mode(" CCD\r"), Mode::Ccd);
+        assert_eq!(mode("split"), Mode::Split);
+        assert_eq!(mode(" SPLIT\r"), Mode::Split);
+        assert_eq!(mode("all"), Mode::FastUnbound);
+        assert_eq!(mode(" ALL "), Mode::FastUnbound);
+        assert_eq!(mode("fast-unbound"), Mode::FastUnbound);
     }
 
     #[test]
@@ -1199,6 +1334,110 @@ mod tests {
         );
         assert!(ok, "should return true for caller-suspended");
         assert!(!resumed.get(), "thread must NOT be resumed when caller passed CREATE_SUSPENDED");
+    }
+
+    #[test]
+    fn dual_ccd_split_activates_on_5950x_and_stays_unbound_on_5900x() {
+        // 5950X / 7950X / 9950X: 16C/32T across two symmetric 32 MiB CCDs (16T/CCD >= 16).
+        let caches_5950x = [(32, SECOND), (32, FIRST)];
+        let all_5950x = FIRST | SECOND;
+
+        // Default `Mode::Fast` and explicit `Mode::Split` both activate dual-CCD split:
+        // hot GPU cluster on CCD0, background workers on CCD1, general title jobs unbound.
+        for mode in [Mode::Fast, Mode::Split] {
+            let m = resolve_masks(mode, &caches_5950x, all_5950x, all_5950x, false);
+            assert_eq!(
+                m,
+                Masks {
+                    title: None,
+                    hot: Some(FIRST as usize),
+                    bg: Some(SECOND as usize),
+                    split: true,
+                },
+                "{mode:?} on 5950X"
+            );
+            // `LARP_BG_CORES=free` disables background isolation while keeping CCD0 hot split.
+            let m_bg_free = resolve_masks(mode, &caches_5950x, all_5950x, all_5950x, true);
+            assert_eq!(
+                m_bg_free,
+                Masks {
+                    title: None,
+                    hot: Some(FIRST as usize),
+                    bg: None,
+                    split: true,
+                },
+                "{mode:?} on 5950X with bg_free"
+            );
+        }
+
+        // `LARP_CORES=all` / `LARP_CORES=fast-unbound` leaves 5950X completely unbound.
+        assert_eq!(
+            resolve_masks(Mode::FastUnbound, &caches_5950x, all_5950x, all_5950x, false),
+            Masks::none()
+        );
+        // `LARP_CORES=ccd` pins ALL title + frame threads onto CCD0 (non-split).
+        assert_eq!(
+            resolve_masks(Mode::Ccd, &caches_5950x, all_5950x, all_5950x, false),
+            Masks {
+                title: Some(FIRST as usize),
+                hot: Some(FIRST as usize),
+                bg: Some(SECOND as usize),
+                split: false,
+            }
+        );
+        // Process affinity restricted to CCD0 alone leaves nothing to split.
+        assert_eq!(
+            resolve_masks(Mode::Fast, &caches_5950x, all_5950x, FIRST, false),
+            Masks::none()
+        );
+
+        // 5900X / 7900X: 12C/24T across two symmetric 32 MiB CCDs (12T/CCD < 16) stays unbound.
+        let ccd0_5900x = 0x0fffu64;
+        let ccd1_5900x = 0x0fff_0000u64;
+        let caches_5900x = [(32, ccd1_5900x), (32, ccd0_5900x)];
+        let all_5900x = ccd0_5900x | ccd1_5900x;
+        for mode in [Mode::Fast, Mode::Split, Mode::FastUnbound, Mode::Ccd] {
+            assert_eq!(
+                resolve_masks(mode, &caches_5900x, all_5900x, all_5900x, false),
+                Masks::none(),
+                "{mode:?} on 5900X must stay unbound"
+            );
+        }
+
+        // Asymmetric X3D (96 MiB + 32 MiB) binds all title + frame threads to V-Cache CCD.
+        let caches_x3d = [(32, FIRST), (96, SECOND)];
+        for mode in [Mode::Fast, Mode::Split, Mode::FastUnbound, Mode::Ccd] {
+            assert_eq!(
+                resolve_masks(mode, &caches_x3d, all_5950x, all_5950x, false),
+                Masks {
+                    title: Some(SECOND as usize),
+                    hot: Some(SECOND as usize),
+                    bg: Some(FIRST as usize),
+                    split: false,
+                },
+                "{mode:?} on X3D"
+            );
+        }
+
+        // Intel hybrid (8P/16T + 8E) binds title + frame to P-cores, bg to E-cores.
+        let p_cores = 0x0000_ffffu64;
+        let e_cores = 0x00ff_0000u64;
+        let hybrid_all = p_cores | e_cores;
+        assert_eq!(
+            resolve_masks(Mode::Fast, &[(36, hybrid_all)], p_cores, hybrid_all, false),
+            Masks {
+                title: Some(p_cores as usize),
+                hot: Some(p_cores as usize),
+                bg: Some(e_cores as usize),
+                split: false,
+            }
+        );
+
+        // Hot GPU title RVAs (Subrender + Render) vs unbound job/audio RVAs.
+        assert!(is_hot_title_rva(0x43c_4140));
+        assert!(is_hot_title_rva(0x23c_efb0));
+        assert!(is_hot_title_rva(0x23c_efe0));
+        assert!(!is_hot_title_rva(0x221_c1f0));
     }
 }
 

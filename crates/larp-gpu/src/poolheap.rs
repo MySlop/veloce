@@ -355,12 +355,18 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
-    let under = |from: usize, to: usize| {
+    let under_spans = |from: usize, to: usize| {
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
-        pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
+        pages[first..].iter().take_while(move |p| p.0 < to).map(move |p| {
+            let a0 = from.max(p.0) - p.0;
+            let a1 = to.min(p.0 + PAGE) - p.0;
+            (p.1, a0, a1)
+        })
     };
     struct One {
         address: usize,
+        end: usize,
+        bytes: u64,
         desc: D3D12_RESOURCE_DESC,
         size: u64,
         alignment: u64,
@@ -382,8 +388,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
         let mut any = false;
-        for page in under(address, m.end) {
+        let mut bytes = 0u64;
+        for (page, a0, a1) in under_spans(address, m.end) {
             by_page.entry(page).or_default().push(ones.len());
+            bytes += (a1 - a0) as u64;
             any = true;
         }
         if !any {
@@ -406,13 +414,49 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One {
+            address,
+            end: m.end,
+            bytes,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+        });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &i in there {
             for &j in there {
                 shares[i][j] = i != j;
+            }
+        }
+    }
+    // Even with exact guest page overlap, the shoreline RGBA32F UAV and
+    // R11G11B10_FLOAT RT+UAV have incompatible opaque native layouts on D3D12
+    // when only partially overlapping — keep them disjoint (skuza-oss/vodka PR #443).
+    let common_bytes = |a: &One, b: &One| -> u64 {
+        let mut total = 0u64;
+        for (pa, a0, a1) in under_spans(a.address, a.end) {
+            for (pb, b0, b1) in under_spans(b.address, b.end) {
+                if pa == pb && a1.min(b1) > a0.max(b0) {
+                    total += (a1.min(b1) - a0.max(b0)) as u64;
+                }
+            }
+        }
+        total
+    };
+    for i in 0..ones.len() {
+        for j in (i + 1)..ones.len() {
+            if !shares[i][j] {
+                continue;
+            }
+            if is_shoreline_float_pair(&ones[i].desc, &ones[j].desc) {
+                let common = common_bytes(&ones[i], &ones[j]);
+                if incompatible_float_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common) {
+                    shares[i][j] = false;
+                    shares[j][i] = false;
+                }
             }
         }
     }
@@ -458,8 +502,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             Flags: flags[n],
         };
         let mut heap: Option<ID3D12Heap> = None;
+        let alloc_t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
         // SAFETY: plain creation.
         let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        if let Some(t0) = alloc_t0 {
+            crate::perflog::note_slab_alloc_us(t0.elapsed().as_micros() as u64, u64::from(made.is_ok()));
+        }
         let Some(heap) = made.as_ref().ok().and(heap) else {
             tracing::warn!(
                 error = ?made.err(),
@@ -535,6 +583,42 @@ pub(crate) fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC
     (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment))
 }
 
+/// Quick format/dimension/flag check for the shoreline `RGBA32F` UAV and
+/// `R11G11B10_FLOAT` RT+UAV pair (skuza-oss/vodka PR #443, issues #295 / #322).
+fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && target.Flags
+            == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+/// The shoreline pass writes an `RGBA32F` UAV (`691c456b95e4519f`) and later
+/// samples it (`ee153b918d4ef2c9`). A packed-float render target aliases part
+/// of it on the console. On D3D12 those textures have opaque native layouts:
+/// partial overlap corrupts shoreline pixels and leaves a blue fringe (#322).
+fn incompatible_float_alias(
+    (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
+    (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
+    common: u64,
+) -> bool {
+    if common >= bytes_a && common >= bytes_b {
+        return false;
+    }
+    is_shoreline_float_pair(a, b)
+}
+
 /// The diagnostics report's line.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
@@ -559,4 +643,35 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::incompatible_float_alias;
+
+    #[test]
+    fn shoreline_float_views_cannot_share_a_partial_allocation() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let storage = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let target = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
+            Flags: storage.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..storage
+        };
+        let full = 4 << 20;
+        let part = 960 << 10;
+        assert!(incompatible_float_alias((&storage, full), (&target, part), part));
+        assert!(incompatible_float_alias((&target, part), (&storage, full), part));
+        assert!(!incompatible_float_alias((&storage, full), (&target, full), full));
+        let mask = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&mask, part), part));
+        let sampled = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..target };
+        assert!(!incompatible_float_alias((&storage, full), (&sampled, part), part));
+    }
 }

@@ -1,16 +1,18 @@
-//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap. The default keeps the
-//! original 64 low-bit locks. Modes 1 and 2 hash the slot into at most 1024 and
-//! 16384 cache-line-sized locks respectively (64 KiB and 1 MiB per large heap).
+//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap. The default is
+//! mode 2 (hashed locks, up to 16384 cache-line-sized stripes / 1 MiB per large
+//! heap). Mode 1 hashes into at most 1024 locks (64 KiB), and mode 0 keeps the
+//! original 64 low-bit locks.
 
 // Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
 // 74ff043. The mapping is fixed for each heap's entire lifetime. Every
 // reader, writer, eviction check and try-lock must choose the same stripe.
 /// The mode `LARP_DESCRIPTOR_STRIPES`'s value `value` asks for: the number
 /// it parses to, once its surrounding spaces are gone (cmd keeps the one
-/// after `set LARP_DESCRIPTOR_STRIPES=1 && ...`, which would otherwise fail
-/// to parse and read as mode 0), or 0 when unset or not a number.
+/// after `set LARP_DESCRIPTOR_STRIPES=0 && ...`, which would otherwise fail
+/// to parse and fall back to the default), or mode 2 (hashed stripes) when
+/// unset or not a number.
 pub(super) fn mode_from(value: Option<&str>) -> u8 {
-    value.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(2)
 }
 
 pub(super) struct Stripes {
@@ -75,7 +77,7 @@ mod tests {
     }
 
     #[test]
-    fn default_and_unknown_modes_keep_the_original_mapping() {
+    fn explicit_zero_and_unknown_modes_keep_the_original_mapping() {
         for mode in [0, 3, 255] {
             let m = Stripes::new(1_000_000, mode);
             assert_eq!(m.len(), 64);
@@ -88,16 +90,37 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_stripes_mode_is_the_trimmed_number_or_zero() {
-        // The trailing space cmd keeps after `set LARP_DESCRIPTOR_STRIPES=1 && ...`
-        // must not fail the parse and fall back to mode 0.
+    fn descriptor_stripes_mode_defaults_to_hashed_mode_two() {
+        // The trailing space cmd keeps after `set LARP_DESCRIPTOR_STRIPES=0 && ...`
+        // must not fail the parse and fall back to the default mode.
         assert_eq!(mode_from(Some("1 ")), 1);
         assert_eq!(mode_from(Some(" 1")), 1);
         assert_eq!(mode_from(Some(" 2 ")), 2);
         assert_eq!(mode_from(Some("0 ")), 0);
-        assert_eq!(mode_from(None), 0);
-        assert_eq!(mode_from(Some("")), 0);
-        assert_eq!(mode_from(Some("soon")), 0);
-        assert_eq!(mode_from(Some("1 2")), 0);
+        assert_eq!(mode_from(None), 2);
+        assert_eq!(mode_from(Some("")), 2);
+        assert_eq!(mode_from(Some("soon")), 2);
+        assert_eq!(mode_from(Some("1 2")), 2);
+
+        // Unset env var selects mode 2 (hashed stripes) spreading regular stride-64 indices.
+        let default_large = Stripes::new(1_000_000, mode_from(None));
+        assert_eq!(default_large.len(), 16384);
+        assert!(
+            (0..256)
+                .map(|i| default_large.at(i * 64))
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                > 200
+        );
+        // A 256-slot heap also gets 256 hashed stripes under the default mode.
+        let default_256 = Stripes::new(256, mode_from(None));
+        assert_eq!(default_256.len(), 256);
+        assert!(
+            (0..256)
+                .map(|i| default_256.at(i * 64))
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                > 128
+        );
     }
 }

@@ -12,7 +12,7 @@
 mod convert;
 pub(crate) mod gbuffer;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -35,7 +35,20 @@ static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT_FULL: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static HIT_HALF: Mutex<Option<(usize, u64)>> = Mutex::new(None);
-static VIEW: Mutex<Option<View>> = Mutex::new(None);
+static VIEW: Mutex<Option<CapturedView>> = Mutex::new(None);
+static LAST_ASPECT_BITS: AtomicU32 = AtomicU32::new(0);
+static HIT_FULL_USED: AtomicU64 = AtomicU64::new(0);
+static HIT_HALF_USED: AtomicU64 = AtomicU64::new(0);
+static HIT_NONE_USED: AtomicU64 = AtomicU64::new(0);
+static VIEW_USED: AtomicU64 = AtomicU64::new(0);
+static VIEW_MISSING: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug)]
+struct CapturedView {
+    view: View,
+    frame: u64,
+    authoritative: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HitKind {
@@ -105,7 +118,14 @@ pub fn status() -> String {
     let used = USED.load(Relaxed);
     let fell = FELL_BACK.load(Relaxed);
     if used > 0 {
-        format!("Active ({used} upscalings, {fell} SR fallbacks).")
+        let hit_f = HIT_FULL_USED.load(Relaxed);
+        let hit_h = HIT_HALF_USED.load(Relaxed);
+        let hit_0 = HIT_NONE_USED.load(Relaxed);
+        let cam_ok = VIEW_USED.load(Relaxed);
+        let cam_miss = VIEW_MISSING.load(Relaxed);
+        format!(
+            "Active ({used} upscalings, {fell} SR fallbacks; hit full/half/none={hit_f}/{hit_h}/{hit_0}, cam ok/miss={cam_ok}/{cam_miss})."
+        )
     } else {
         "On (waiting for G-buffer pass).".to_owned()
     }
@@ -329,8 +349,10 @@ impl View {
         });
         let no_translation = rotation[3] == [0.0, 0.0, 0.0, 1.0] && inverse[3] == [0.0, 0.0, 0.0, 1.0];
         let transposed = (0..3).all(|i| (0..3).all(|j| (rotation[i][j] - inverse[j][i]).abs() < 1e-4));
-        let scale = [w(16), w(21)].map(|s| if s.is_finite() && s > 0.0 { s } else { 0.0 });
-        if !(rotation_rows && no_translation && transposed) {
+        let scale = [w(16), w(21)];
+        let perspective = scale.iter().all(|s| s.is_finite() && *s > 0.1)
+            && (0.5..=4.0).contains(&(scale[1] / scale[0]));
+        if !(rotation_rows && no_translation && transposed && perspective) {
             return None;
         }
         let position = [w(48), w(49), w(50)];
@@ -347,14 +369,82 @@ impl View {
     }
 }
 
-pub(crate) fn note_view(words: &[u32]) {
-    if let Some(view) = View::of_constants(words) {
+fn note_view_in(
+    slot: &mut Option<CapturedView>,
+    view: View,
+    frame: u64,
+    authoritative: bool,
+    expected_aspect: Option<f32>,
+) -> bool {
+    if !authoritative {
+        // Reject non-main perspective cameras (e.g. 1:1 cubemap/reflection probes)
+        // when we already know the output aspect ratio.
+        if let Some(expected) = expected_aspect {
+            let aspect = view.scale[1] / view.scale[0];
+            if (aspect - expected).abs() > expected * 0.15 {
+                return false;
+            }
+        }
+        // Never overwrite an authoritative main-camera capture from the same or
+        // immediately preceding frame with generic compute root constants.
+        if let Some(prev) = *slot
+            && prev.authoritative
+            && frame.saturating_sub(prev.frame) <= 1
+        {
+            return false;
+        }
+    }
+    *slot = Some(CapturedView { view, frame, authoritative });
+    true
+}
+
+/// Latest frame number on which an authoritative main-camera view was stored,
+/// allowing `note_view_fallback` to bail lock-free without 4x4 matrix math.
+static PRIMARY_VIEW_FRAME: AtomicU64 = AtomicU64::new(0);
+
+fn record_view(words: &[u32], authoritative: bool) {
+    let frame = crate::queue::presented() + 1;
+    if !authoritative {
+        let primary = PRIMARY_VIEW_FRAME.load(Relaxed);
+        if primary != 0 && frame.saturating_sub(primary) <= 1 {
+            return;
+        }
+    }
+    let Some(view) = View::of_constants(words) else {
+        return;
+    };
+    let expected = f32::from_bits(LAST_ASPECT_BITS.load(Relaxed));
+    let expected = (expected > 0.1 && expected.is_finite()).then_some(expected);
+    let stored = {
+        let mut guard = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+        note_view_in(&mut guard, view, frame, authoritative, expected)
+    };
+    if stored {
+        if authoritative {
+            PRIMARY_VIEW_FRAME.store(frame, Relaxed);
+        }
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
-            tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, scale = ?view.scale, "Ray Reconstruction: captured camera view");
+            tracing::info!(
+                authoritative,
+                forward = ?view.view_to_world[2],
+                position = ?view.position,
+                scale = ?view.scale,
+                "Ray Reconstruction: captured camera view"
+            );
         }
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
     }
+}
+
+/// Captures the main camera from the authoritative reflection/camera CBV (`71883e40620a567a`).
+pub(crate) fn note_view_primary(words: &[u32]) {
+    record_view(words, true);
+}
+
+/// Fallback camera capture from generic compute root constants; never clobbers a fresh
+/// authoritative capture or accepts mismatched-aspect probe/shadow cameras.
+pub(crate) fn note_view_fallback(words: &[u32]) {
+    record_view(words, false);
 }
 
 pub(crate) fn note_hit_distance(resource: usize, kind: HitKind) {
@@ -365,12 +455,44 @@ pub(crate) fn note_hit_distance(resource: usize, kind: HitKind) {
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
 }
 
-pub(crate) fn view() -> Option<View> {
-    if env_flag("LARP_RR_CAMERA") == Some(false) {
+fn camera_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| env_flag("LARP_RR_CAMERA") == Some(false))
+}
+
+fn translation_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| env_flag("LARP_RR_TRANSLATION") == Some(false))
+}
+
+fn hit_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) == Some(false))
+}
+
+/// Opt-in HDR emissive reactive mask (`LARP_RR_REACTIVE=1`; default OFF).
+/// Un-normalized HDR reactive masks cause DLSS-RR to discard temporal shadow history on
+/// bright sunlit surfaces; RR Preset F uses G-buffer guides natively without one.
+fn reactive_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_flag("LARP_RR_REACTIVE").unwrap_or(false))
+}
+
+fn fresh_view(captured: Option<CapturedView>, now: u64) -> Option<View> {
+    let c = captured?;
+    if now.saturating_sub(c.frame) > FRESH_FRAMES {
         return None;
     }
-    let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if env_flag("LARP_RR_TRANSLATION") == Some(false) {
+    Some(c.view)
+}
+
+fn view_for_frame(now: u64) -> Option<View> {
+    if camera_off() {
+        return None;
+    }
+    let captured = *VIEW.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v = fresh_view(captured, now)?;
+    if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
     Some(v)
@@ -480,7 +602,7 @@ fn resolve_hit(
     now: u64,
     held: &mut Vec<crate::resource::Held>,
 ) -> Option<(ID3D12Resource, HitKind)> {
-    if env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) == Some(false) {
+    if hit_off() {
         return None;
     }
     let candidates = [
@@ -520,9 +642,19 @@ fn resolve_hit(
     None
 }
 
-pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, color: Option<&ID3D12Resource>) -> Option<Guides> {
+pub(crate) fn gather(
+    list: &HostList,
+    render: [u32; 2],
+    upscale: [u32; 2],
+    flags: u32,
+    color: Option<&ID3D12Resource>,
+    pre_exposure: f32,
+) -> Option<Guides> {
     if !ready() {
         return None;
+    }
+    if upscale[0] > 0 && upscale[1] > 0 {
+        LAST_ASPECT_BITS.store((upscale[0] as f32 / upscale[1] as f32).to_bits(), Relaxed);
     }
     let map = match map() {
         None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
@@ -548,8 +680,18 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, color: Optio
     }
     let mut held = Vec::new();
     let hit_tex = resolve_hit(list, render, now, &mut held);
-    let reactive_color = if env_flag("LARP_RR_REACTIVE") == Some(false) { None } else { color };
-    let camera_view = view();
+    match hit_tex.as_ref().map(|(_, k)| *k) {
+        Some(HitKind::FullResSigned) => HIT_FULL_USED.fetch_add(1, Relaxed),
+        Some(HitKind::HalfResSignedMiss) => HIT_HALF_USED.fetch_add(1, Relaxed),
+        None => HIT_NONE_USED.fetch_add(1, Relaxed),
+    };
+    let reactive_color = if reactive_enabled() { color } else { None };
+    let camera_view = view_for_frame(now);
+    if camera_view.is_some() {
+        VIEW_USED.fetch_add(1, Relaxed);
+    } else {
+        VIEW_MISSING.fetch_add(1, Relaxed);
+    }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
         let addr = bound.slot(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
@@ -594,7 +736,16 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32, color: Optio
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
         let hit_arg = hit_tex.as_ref().map(|(t, k)| (t, *k));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_arg, reactive_color, camera_view) {
+        let made = match convert::record(
+            list,
+            render,
+            convert::Kinds::of(map),
+            &inputs,
+            hit_arg,
+            reactive_color,
+            camera_view,
+            pre_exposure,
+        ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -737,6 +888,59 @@ mod tests {
         }
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
+        }
+    }
+
+    #[test]
+    fn primary_view_is_not_overwritten_by_fallback_or_ortho_shadow_matrices() {
+        let make_words = |sx: f32, sy: f32, px: f32| -> Vec<u32> {
+            let mut words = vec![0u32; 51];
+            let id = [
+                [1.0f32, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            for r in 0..4 {
+                for c in 0..4 {
+                    words[r * 4 + c] = id[r][c].to_bits();
+                    words[32 + r * 4 + c] = id[r][c].to_bits();
+                }
+            }
+            words[16] = sx.to_bits();
+            words[21] = sy.to_bits();
+            words[48] = px.to_bits();
+            words
+        };
+
+        // Orthographic / zero-scale shadow or probe matrices must be rejected.
+        assert!(View::of_constants(&make_words(0.0, 0.0, 1.0)).is_none());
+        assert!(View::of_constants(&make_words(0.01, 0.01, 1.0)).is_none());
+
+        let main_view = View::of_constants(&make_words(2.25, 4.0, 100.0)).expect("16:9 main view");
+        let probe_1x1 = View::of_constants(&make_words(2.0, 2.0, 5.0)).expect("1:1 probe view");
+        let alt_16x9 = View::of_constants(&make_words(2.25, 4.0, 200.0)).expect("other 16:9 view");
+
+        let mut slot = None;
+        // Fallback rejects 1:1 cubemap probe when output aspect is 16:9.
+        assert!(!note_view_in(&mut slot, probe_1x1, 10, false, Some(16.0 / 9.0)));
+        assert!(slot.is_none());
+
+        // Primary capture succeeds and cannot be clobbered on the same or next frame by fallback.
+        assert!(note_view_in(&mut slot, main_view, 10, true, Some(16.0 / 9.0)));
+        assert!(!note_view_in(&mut slot, alt_16x9, 10, false, Some(16.0 / 9.0)));
+        assert!(!note_view_in(&mut slot, alt_16x9, 11, false, Some(16.0 / 9.0)));
+        assert_eq!(slot.unwrap().view.position[0], 100.0);
+
+        // Fresh view expires after FRESH_FRAMES.
+        assert!(fresh_view(slot, 10 + FRESH_FRAMES).is_some());
+        assert!(fresh_view(slot, 10 + FRESH_FRAMES + 1).is_none());
+    }
+
+    #[test]
+    fn reactive_mask_defaults_off_unless_explicitly_enabled() {
+        if std::env::var_os("LARP_RR_REACTIVE").is_none() {
+            assert!(!reactive_enabled());
         }
     }
 }

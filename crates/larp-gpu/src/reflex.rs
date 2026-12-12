@@ -410,6 +410,7 @@ fn slept(us: u64) {
     SLEEPS.fetch_add(1, Relaxed);
     SLEPT_US.fetch_add(us, Relaxed);
     LONGEST_US.fetch_max(us, Relaxed);
+    crate::perflog::note_reflex_sleep_us(us);
 }
 
 /// The game tick [`tick_begin`] opened has returned.

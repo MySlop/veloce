@@ -25,6 +25,8 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::time::Instant;
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
@@ -33,7 +35,12 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
-const IDLE_MS: u64 = 5_000;
+/// Idle grace before excess upload arenas past [`SPARE_ARENAS`] are released.
+const IDLE_MS: u64 = 30_000;
+/// Recycled 16 MiB upload arenas kept warm alongside `current` (zero VRAM cost
+/// on native Windows) so streaming bursts rotate arenas without mid-frame
+/// `CreateCommittedResource` / `CreateHeap` stalls.
+const SPARE_ARENAS: usize = 2;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -44,6 +51,17 @@ pub(crate) struct Piece {
     /// Where the CPU writes it (`buffer`'s mapping at `offset`).
     pub(crate) data: *mut u8,
     /// The arena it was cut from; none for a buffer of its own.
+    pub(crate) arena: Option<usize>,
+}
+
+/// Zero-clone variant of [`Piece`] for arena-backed cuts (`arena: Some(i)`
+/// leaves `own_buffer: None` so callers avoid per-block COM `AddRef`/`Release`
+/// storms and borrow/clone each arena buffer at most once per submission via
+/// [`Staging::arena_buffer`]).
+pub(crate) struct RawPiece {
+    pub(crate) own_buffer: Option<ID3D12Resource>,
+    pub(crate) offset: u64,
+    pub(crate) data: *mut u8,
     pub(crate) arena: Option<usize>,
 }
 
@@ -71,9 +89,44 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    #[cfg(test)]
     fn expired(&mut self, finished: u64, now: u64) -> bool {
         self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
     }
+}
+
+/// Selects indices of reusable non-current arenas exceeding `keep_spares`
+/// whose idle duration has reached [`IDLE_MS`] (oldest idle first so the
+/// freshest `keep_spares` arenas remain warm for reuse).
+fn select_expired_spares<'a>(
+    usages: impl Iterator<Item = (usize, Option<&'a mut Usage>)>,
+    current: Option<usize>,
+    finished: u64,
+    now: u64,
+    keep_spares: usize,
+) -> Vec<usize> {
+    let mut reusable: Vec<(usize, u64)> = Vec::new();
+    for (i, usage) in usages {
+        if Some(i) == current {
+            continue;
+        }
+        if let Some(u) = usage
+            && u.reusable(finished)
+        {
+            let since = *u.idle_since.get_or_insert(now);
+            reusable.push((i, since));
+        }
+    }
+    if reusable.len() <= keep_spares {
+        return Vec::new();
+    }
+    reusable.sort_unstable_by_key(|&(i, since)| (since, i));
+    let excess = reusable.len() - keep_spares;
+    reusable
+        .into_iter()
+        .take(excess)
+        .filter_map(|(i, since)| (now.saturating_sub(since) >= IDLE_MS).then_some(i))
+        .collect()
 }
 
 /// A user's arenas.
@@ -185,6 +238,65 @@ impl Staging {
         }
     }
 
+    /// Like [`Staging::cut_from`], returning a [`RawPiece`] that avoids cloning
+    /// the arena `ID3D12Resource` on arena cuts (`own_buffer: None`).
+    pub(crate) fn cut_from_raw(&mut self, len: u64, made: &mut Option<Made>) -> Result<RawPiece, Want> {
+        match made.take().map(|m| self.cut_with_raw(len, m)) {
+            Some(Ok(piece)) => Ok(piece),
+            Some(Err(m)) => {
+                *made = Some(m);
+                self.cut_raw(len)
+            }
+            None => self.cut_raw(len),
+        }
+    }
+
+    fn cut_raw(&mut self, len: u64) -> Result<RawPiece, Want> {
+        let (name, made) = (self.name, self.made);
+        let want = |own| Want { len, own, name, made };
+        if len > ARENA_PIECE_MOST {
+            return Err(want(true));
+        }
+        let piece = Self::piece(len);
+        if !self.has_room(piece) {
+            let finished = crate::host::finished();
+            let free = self
+                .arenas
+                .iter()
+                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
+            let Some(i) = free else {
+                return Err(want(false));
+            };
+            self.arenas[i].as_mut().unwrap().used = 0;
+            self.current = Some(i);
+        }
+        Ok(self.cut_current_raw(piece))
+    }
+
+    fn cut_with_raw(&mut self, len: u64, made: Made) -> Result<RawPiece, Made> {
+        if made.own {
+            if made.len < len {
+                return Err(made);
+            }
+            return Ok(RawPiece { own_buffer: Some(made.buffer), offset: 0, data: made.data, arena: None });
+        }
+        if len > ARENA_PIECE_MOST {
+            return Err(made);
+        }
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
+        if i == self.arenas.len() {
+            self.arenas.push(arena);
+        } else {
+            self.arenas[i] = arena;
+        }
+        let piece = Self::piece(len);
+        if !self.has_room(piece) {
+            self.current = Some(i);
+        }
+        Ok(self.cut_current_raw(piece))
+    }
+
     fn has_room(&self, piece: u64) -> bool {
         self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
     }
@@ -202,6 +314,23 @@ impl Staging {
         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
     }
 
+    /// Like [`Staging::cut_current`], without cloning `a.buffer` (zero COM `AddRef`).
+    fn cut_current_raw(&mut self, piece: u64) -> RawPiece {
+        let i = self.current.expect("an arena with room is current");
+        let a = self.arenas[i].as_mut().unwrap();
+        let at = a.used;
+        a.used += piece;
+        a.usage.waiting += 1;
+        a.usage.idle_since = None;
+        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        RawPiece { own_buffer: None, offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+    }
+
+    /// Borrows the upload buffer backing arena `arena`, if live.
+    pub(crate) fn arena_buffer(&self, arena: usize) -> Option<&ID3D12Resource> {
+        self.arenas.get(arena)?.as_ref().map(|a| &a.buffer)
+    }
+
     /// A piece cut from arena `arena` (a [`Piece`]'s) is taken by
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
@@ -213,14 +342,29 @@ impl Staging {
         }
     }
 
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// Releases excess spare arenas past [`SPARE_ARENAS`] that have remained
+    /// idle for at least [`IDLE_MS`]. Keeps `current` plus up to [`SPARE_ARENAS`]
+    /// recycled arenas warm for burst rotation. The caller drops the returned
+    /// buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        let mut released = Vec::new();
-        for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
-                released.push(slot.take().unwrap().buffer);
+        self.trim_keeping(finished, now, SPARE_ARENAS)
+    }
+
+    fn trim_keeping(&mut self, finished: u64, now: u64, keep_spares: usize) -> Vec<ID3D12Resource> {
+        let expired = select_expired_spares(
+            self.arenas
+                .iter_mut()
+                .enumerate()
+                .map(|(i, slot)| (i, slot.as_mut().map(|a| &mut a.usage))),
+            self.current,
+            finished,
+            now,
+            keep_spares,
+        );
+        let mut released = Vec::with_capacity(expired.len());
+        for i in expired {
+            if let Some(arena) = self.arenas[i].take() {
+                released.push(arena.buffer);
             }
         }
         released
@@ -274,12 +418,21 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
+        let comm_probe = crate::perflog::is_enabled().then(|| (crate::heaps::placed_on_thread(), Instant::now()));
         let (buffer, data) = allocate_staging(
             crate::host::on_wine(),
             || crate::cardmem::may_place(bytes),
             || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
             || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
         )?;
+        // Only record committed-resource allocation time when the buffer did not
+        // come from a placed `heaps::Bucket::Upload` slice (whose `CreateHeap` is
+        // already attributed via `perflog::note_bucket_alloc_us`).
+        if let Some((placed_before, t0)) = comm_probe
+            && crate::heaps::placed_on_thread() == placed_before
+        {
+            crate::perflog::note_comm_alloc_us(t0.elapsed().as_micros() as u64);
+        }
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
@@ -384,16 +537,61 @@ mod tests {
         assert_eq!(first.arena, Some(0));
         assert_eq!(active.arena, Some(1));
 
-        assert!(staging.trim(7, IDLE_MS).is_empty());
+        assert!(staging.trim_keeping(7, IDLE_MS, 0).is_empty());
         staging.taken(first.arena, 8);
-        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
-        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
-        let released = staging.trim(8, IDLE_MS * 4);
+        assert!(staging.trim_keeping(7, IDLE_MS * 2, 0).is_empty());
+        assert!(staging.trim_keeping(8, IDLE_MS * 3, 0).is_empty());
+        let released = staging.trim_keeping(8, IDLE_MS * 4, 0);
         assert_eq!(released.as_slice(), &[first.buffer]);
         assert!(staging.arenas[0].is_none());
         staging.taken(active.arena, 9);
         let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         assert_eq!(staging.arenas.len(), 2);
         assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+    }
+
+    #[test]
+    fn trim_keeps_warm_spares_and_releases_only_expired_excess() {
+        // 5 arenas: index 4 is current; indices 0..4 are non-current spares.
+        let mut usages = vec![
+            Some(Usage { waiting: 0, sent_in: 5, idle_since: Some(0) }),
+            Some(Usage { waiting: 0, sent_in: 6, idle_since: Some(5_000) }),
+            Some(Usage { waiting: 0, sent_in: 7, idle_since: Some(20_000) }),
+            Some(Usage { waiting: 1, sent_in: 8, idle_since: None }), // still in use
+            Some(Usage { waiting: 0, sent_in: 9, idle_since: None }), // current
+        ];
+        // Before `IDLE_MS` for oldest excess (index 0): nothing expires.
+        assert!(
+            select_expired_spares(
+                usages.iter_mut().enumerate().map(|(i, u)| (i, u.as_mut())),
+                Some(4),
+                10,
+                IDLE_MS - 1,
+                SPARE_ARENAS,
+            )
+            .is_empty()
+        );
+        // At `IDLE_MS`: 3 reusable spares (0, 1, 2) > SPARE_ARENAS (2) -> oldest (0) expires.
+        let expired = select_expired_spares(
+            usages.iter_mut().enumerate().map(|(i, u)| (i, u.as_mut())),
+            Some(4),
+            10,
+            IDLE_MS,
+            SPARE_ARENAS,
+        );
+        assert_eq!(expired, vec![0]);
+        usages[0] = None;
+
+        // Remaining 2 reusable spares (1, 2) == SPARE_ARENAS -> kept warm indefinitely.
+        assert!(
+            select_expired_spares(
+                usages.iter_mut().enumerate().map(|(i, u)| (i, u.as_mut())),
+                Some(4),
+                10,
+                IDLE_MS * 10,
+                SPARE_ARENAS,
+            )
+            .is_empty()
+        );
     }
 }

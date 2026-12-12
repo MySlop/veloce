@@ -134,10 +134,14 @@ const OWN: u64 = LARGE / 2;
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
-/// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
-const UPLOAD: u64 = 32 << 20;
+/// Upload memory is cut from buffers of this size (4 fit per 64 MiB
+/// `Bucket::Upload` heap); a request over [`OWN_UPLOAD`] gets a buffer of its own.
+const UPLOAD: u64 = 16 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+/// Idle timeout (seconds) before finished recycled upload arenas are released.
+const UPLOAD_IDLE_SECS: u64 = 30;
+/// Maximum finished 16 MiB upload arenas kept warm for immediate reuse (64 MiB).
+const UPLOAD_POOL_MAX: usize = 4;
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
@@ -227,14 +231,15 @@ struct Piece {
     bind: u16,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     kind: Kind,
-    /// A program was declared to write it.
-    written: bool,
+    /// A program was declared to write it (`AtomicBool` so `gpu_written` takes
+    /// only `STATE.read()` and never stalls parallel `readable` readers).
+    written: AtomicBool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
-    /// A bind was answered from it (diagnostics).
+    /// A bind was answered from it (diagnostics; `AtomicBool` for read-only locking).
     #[cfg(feature = "diagnostics")]
-    bound: bool,
+    bound: AtomicBool,
 }
 
 impl Piece {
@@ -264,10 +269,33 @@ enum Rest {
     Own(u32),
 }
 
-struct Upload {
-    buffer: ID3D12Resource,
+/// A 16 MiB upload arena tracked across CPU writes (`writing`), queued
+/// copies (`queued`), and GPU completion (`sent_in <= finished()`) so finished
+/// arenas are recycled instead of reallocated every 16 MiB.
+struct UploadArena<B> {
+    id: u64,
+    buffer: B,
     data: *mut u8,
     used: u64,
+    writing: u32,
+    queued: u32,
+    sent_in: u64,
+    last_used: std::time::Instant,
+}
+// SAFETY: D3D12 resources are free-threaded; each cut writes disjoint ranges of `data`.
+unsafe impl<B: Send> Send for UploadArena<B> {}
+
+/// Pool of 16 MiB upload arenas with GPU-completion recycling and ~30s idle trimming.
+struct UploadPool<B> {
+    active: Option<UploadArena<B>>,
+    retired: Vec<UploadArena<B>>,
+    next_id: u64,
+}
+
+impl<B> Default for UploadPool<B> {
+    fn default() -> Self {
+        Self { active: None, retired: Vec::new(), next_id: 0 }
+    }
 }
 
 /// Objects removed from `State` during [`State::settle`] to be dropped
@@ -276,6 +304,7 @@ struct Upload {
 enum SettledDrop {
     Span(crate::sparse::Span),
     Buffer(Buffer),
+    Upload(ID3D12Resource),
 }
 // SAFETY: `ID3D12Resource`, `Sparse`, and `Span` are free-threaded / Send.
 unsafe impl Send for SettledDrop {}
@@ -294,10 +323,9 @@ struct State {
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
+    /// Copies waiting for the next submission.
     copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
-    upload: Option<Upload>,
+    uploads: UploadPool<ID3D12Resource>,
     next_id: u64,
     large_made: u64,
     own_made: u64,
@@ -305,17 +333,40 @@ struct State {
 // SAFETY: D3D12 objects are free-threaded; the upload mapping is written
 // only by the thread that cut its range.
 unsafe impl Send for State {}
+// SAFETY: `STATE` is an `RwLock` whose shared-read paths only read immutable
+// fields, `AtomicBool`s, or `BTreeMap`/`FastMap` indices (never mutating mappings).
+unsafe impl Sync for State {}
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Lock-free mirrors of `State::copies` non-empty and the earliest
-/// `State::resting` submission number so [`take`] skips `STATE` when idle.
+static STATE: RwLock<Option<State>> = RwLock::new(None);
+/// Lock-free mirrors of `State::copies` non-empty, earliest `State::resting`
+/// submission number, and next upload-arena idle-trim timestamp (tenths of a
+/// second from `crate::host::moment()`) so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
+static UPLOAD_TRIM_AT_TENTHS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Upload bytes waiting for the next submission, paired with [`DRAINED`]
+/// (leaf lock — never held while acquiring `STATE`).
+static UPLOAD_BYTES: Mutex<u64> = Mutex::new(0);
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
+/// Serializes concurrent 256 MiB large-buffer creation outside `STATE.write()`.
+static GROW_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes shared 16 MiB upload-arena creation outside `STATE.write()`.
+static ARENA_MAKE: Mutex<()> = Mutex::new(());
 
-fn state() -> std::sync::MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+#[inline]
+fn state_read() -> std::sync::RwLockReadGuard<'static, Option<State>> {
+    STATE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn state_write() -> std::sync::RwLockWriteGuard<'static, Option<State>> {
+    STATE.write().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn upload_bytes() -> std::sync::MutexGuard<'static, u64> {
+    UPLOAD_BYTES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The host copy object of each slot (an own buffer's in each of its
@@ -348,10 +399,12 @@ impl State {
         found
     }
 
-    /// What waited for submissions that have now finished is free again.
-    /// Returns detached buffers/spans so the caller drops them outside `STATE`.
+    /// What waited for submissions that have now finished is free again, and
+    /// idle/excess recycled upload arenas are trimmed. Returns detached objects
+    /// so the caller drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
         let finished = crate::host::submissions().1;
+        let now = std::time::Instant::now();
         let mut dropped = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
             let Some((_, rest)) = self.resting.pop_front() else { break };
@@ -385,7 +438,24 @@ impl State {
             }
         }
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        for buf in self.uploads.trim_idle(finished, now, std::time::Duration::from_secs(UPLOAD_IDLE_SECS)) {
+            dropped.push(SettledDrop::Upload(buf));
+        }
+        self.sync_upload_trim_hint(now);
         dropped
+    }
+
+    fn sync_upload_trim_hint(&self, now: std::time::Instant) {
+        let next = match self.uploads.earliest_last_used() {
+            None => u64::MAX,
+            Some(earliest) => {
+                let now_tenths = crate::host::moment() & 0xffff_ffff;
+                let elapsed_tenths = now.saturating_duration_since(earliest).as_millis() as u64 / 100;
+                let wait_tenths = (UPLOAD_IDLE_SECS * 10).saturating_sub(elapsed_tenths).max(10);
+                now_tenths.saturating_add(wait_tenths)
+            }
+        };
+        UPLOAD_TRIM_AT_TENTHS.store(next, Ordering::Release);
     }
 
     /// The first run of `n` free slots.
@@ -400,9 +470,7 @@ impl State {
         None
     }
 
-    /// A buffer of `slots` slots, `size` bytes, its host copy over its
-    /// slots' addresses; `large` with all its units free.
-    fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
+    fn reserve_slots(&mut self, slots: u32) -> Option<u32> {
         if self.taken.is_empty() {
             self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
         }
@@ -411,104 +479,85 @@ impl State {
             said_once(&SAID_SLOTS, "pieces: their address range is full; buffers made from now on are served from title memory (said once; counted)");
             return None;
         };
-        let host = crate::host::host()?;
-        // A large buffer is a reserved one where the host can (module
-        // comment): in the common state, as a committed one is.
-        let sparse = if large {
-            let sparse = crate::sparse::Sparse::new(
-                size,
-                CHUNK,
-                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
-                crate::sparse::Class::Geometry,
-            );
-            if sparse.is_none() {
-                crate::sparse::whole(crate::sparse::Class::Geometry);
-            }
-            sparse
-        } else {
-            None
-        };
-        let resource = match &sparse {
-            Some(s) => {
-                crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
-                Some(s.resource().clone())
-            }
-            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
-        };
-        let Some(resource) = resource else {
-            add(NO_BUFFER, 1);
-            said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)");
-            return None;
-        };
-        let start = slot_address(slot);
-        crate::host::name(&resource, || {
-            format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
-        });
-        let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
-        {
-            let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
-            for s in slot..slot + slots {
-                self.taken[s as usize] = true;
-                if let Some(e) = shadows.get_mut(s as usize) {
-                    *e = Some(shadow.clone());
-                }
-            }
-            crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
-        }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
-        if large {
-            self.large_made += 1;
-            add(LARGE_MADE, 1);
-        } else {
-            self.own_made += 1;
-            add(OWN_MADE, 1);
+        for s in slot..slot + slots {
+            self.taken[s as usize] = true;
         }
         Some(slot)
     }
 
-    /// Room for a piece of `len` bytes: its slot and offset, and the chunks
-    /// it holds of a reserved buffer. `None` too (counted with no buffer)
-    /// where the card has no memory for a chunk it needs.
-    fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
-        if len > OWN {
-            let size = (len + TAIL).next_multiple_of(1 << 16);
-            let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
-            return Some((slot, 0, None));
+    fn unreserve_slots(&mut self, slot: u32, slots: u32) {
+        for s in slot..slot + slots {
+            if let Some(t) = self.taken.get_mut(s as usize) {
+                *t = false;
+            }
         }
-        let n = (len / UNIT) as u32;
-        let mut found = None;
+    }
+
+    fn take_existing_units(&mut self, n: u32) -> Option<(u32, u32, Option<Arc<crate::sparse::Sparse>>)> {
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else { continue };
             if let Some(first) = take_units(free, n) {
-                found = Some((slot, first));
-                break;
+                return Some((slot, first, b.sparse.clone()));
             }
         }
-        let (slot, first) = match found {
-            Some(found) => found,
-            None => {
-                let slot = self.new_buffer(1, LARGE, true)?;
-                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
-            }
-        };
-        let offset = u64::from(first) * UNIT;
-        let b = self.buffers.get_mut(&slot)?;
-        let span = match &b.sparse {
-            Some(sparse) => match sparse.span(offset, len) {
-                Some(span) => Some(span),
-                None => {
-                    if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
-                    }
-                    add(NO_BUFFER, 1);
-                    return None;
+        None
+    }
+
+    fn insert_piece(
+        &mut self,
+        slot: u32,
+        offset: u64,
+        plen: u64,
+        span: Option<crate::sparse::Span>,
+        spec: PieceSpec,
+    ) -> (u64, u64) {
+        if let Some(&old) = self.by_object.get(&spec.object) {
+            self.release(old);
+            add(REMADE, 1);
+        }
+        let meeting = self.meeting(spec.system, spec.system + spec.len.max(1));
+        if !meeting.is_empty() {
+            add(OVER_LIVE, 1);
+            let twice: usize = meeting
+                .iter()
+                .filter_map(|a| self.pieces.get(a))
+                .map(|p| (spec.system + spec.len).min(p.system + p.used).saturating_sub(spec.system.max(p.system)))
+                .max()
+                .unwrap_or(0);
+            add(OVER_BYTES, twice as u64);
+            #[cfg(feature = "diagnostics")]
+            for old in &meeting {
+                if let Some(p) = self.pieces.get(old) {
+                    made_over(*old, p, self.next_id, spec.object, spec.vtable, spec.system, spec.len, spec.bind);
                 }
+            }
+        }
+        let address = slot_address(slot) + offset;
+        self.next_id += 1;
+        let id = self.next_id;
+        self.pieces.insert(
+            address,
+            Piece {
+                id,
+                slot,
+                offset,
+                len: plen,
+                system: spec.system,
+                used: spec.len,
+                object: spec.object,
+                bind: spec.bind,
+                kind: spec.kind,
+                written: AtomicBool::new(false),
+                span,
+                #[cfg(feature = "diagnostics")]
+                bound: AtomicBool::new(false),
             },
-            None => None,
-        };
-        Some((slot, offset, span))
+        );
+        for part in spec.system / REACH..=(spec.system + spec.len.max(1) - 1) / REACH {
+            self.by_system.entry(part).or_default().push(address);
+        }
+        self.by_object.insert(spec.object, address);
+        (address, id)
     }
 
     /// The piece at `address` is released: its space rests until the
@@ -535,53 +584,251 @@ impl State {
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
     }
-
-    /// `len` bytes of upload memory, cut from the current upload buffer, or
-    /// what must be made first. `made`, memory made for an earlier `Want`
-    /// of the same `len`: a buffer of its own is taken; an upload buffer
-    /// replaces the current one only if that still lacks room. What is not
-    /// used any more (the made buffer, or the one it replaced) is handed
-    /// back, to be let go after the lock.
-    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
-            return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
-                _ => Err(Want::Own(len)),
-            };
-        }
-        let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
-            match made {
-                Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
-                _ => return Err(Want::Upload),
-            }
-        } else {
-            made
-        };
-        let a = self.upload.as_mut().ok_or(Want::Upload)?;
-        let at = a.used;
-        a.used += len16;
-        // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
-    }
 }
 
-/// Upload memory a cut lacks ([`State::cut`]): a buffer of its own of that
-/// many bytes, or a new upload buffer.
+#[derive(Clone, Copy)]
+struct PieceSpec {
+    object: usize,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    vtable: usize,
+    system: usize,
+    len: usize,
+    bind: u16,
+    kind: Kind,
+}
+
+/// Allocates a large reserved/committed buffer or an own committed buffer
+/// OUTSIDE `STATE.write()`. Instruments `CreateCommittedResource` fallbacks
+/// (`host.uav_buffer`) with `perflog::note_comm_alloc_us`.
+fn create_piece_buffer(size: u64, large: bool) -> Option<(ID3D12Resource, Option<Arc<crate::sparse::Sparse>>)> {
+    let host = crate::host::host()?;
+    // A large buffer is a reserved one where the host can (module
+    // comment): in the common state, as a committed one is.
+    let sparse = if large {
+        let sparse = crate::sparse::Sparse::new(
+            size,
+            CHUNK,
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+            crate::sparse::Class::Geometry,
+        );
+        if sparse.is_none() {
+            crate::sparse::whole(crate::sparse::Class::Geometry);
+        }
+        sparse
+    } else {
+        None
+    };
+    let resource = match &sparse {
+        Some(s) => {
+            crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
+            Some(s.resource().clone())
+        }
+        None => {
+            let t_comm = crate::perflog::is_enabled().then(std::time::Instant::now);
+            let res = host.uav_buffer(crate::hostmem::Pool::Geometry, size);
+            if let Some(t) = t_comm {
+                crate::perflog::note_comm_alloc_us(t.elapsed().as_micros() as u64);
+            }
+            res
+        }
+    };
+    let Some(resource) = resource else {
+        add(NO_BUFFER, 1);
+        said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)");
+        return None;
+    };
+    Some((resource, sparse))
+}
+
+/// Names `resource`, constructs its [`Shadow`], and installs it into [`SHADOWS`]
+/// OUTSIDE `STATE.write()`. Safe because `slot..slot + slots` are already marked
+/// taken in `State::taken` and no piece is placed in the buffer until after this returns.
+fn publish_shadow(slot: u32, slots: u32, size: u64, large: bool, resource: &ID3D12Resource) {
+    let start = slot_address(slot);
+    crate::host::name(resource, || {
+        format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
+    });
+    let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
+    {
+        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        for s in slot..slot + slots {
+            if let Some(e) = shadows.get_mut(s as usize) {
+                *e = Some(shadow.clone());
+            }
+        }
+    }
+    crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+}
+
+/// Upload memory a cut lacks ([`UploadPool::cut`]): a buffer of its own of that
+/// many bytes, or a new 16 MiB upload arena.
+#[derive(Debug)]
 enum Want {
     Own(u64),
     Upload,
 }
 
 /// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
-enum Made {
-    Own(ID3D12Resource, *mut u8),
-    Upload(Upload),
+enum MadeBuf<B> {
+    Own(B, *mut u8),
+    Upload(B, *mut u8),
 }
+// SAFETY: D3D12 resources are free-threaded; mappings are written only by the thread holding the cut.
+unsafe impl<B: Send> Send for MadeBuf<B> {}
+
+type Made = MadeBuf<ID3D12Resource>;
 
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
-/// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+/// writes the bytes, and the shared arena id (`None` for an own buffer).
+type CutBuf<B> = (B, u64, *mut u8, Option<u64>);
+type Cut = CutBuf<ID3D12Resource>;
+
+impl<B: Clone> UploadPool<B> {
+    fn cut(
+        &mut self,
+        len: u64,
+        made: Option<MadeBuf<B>>,
+        finished: u64,
+        now: std::time::Instant,
+    ) -> Result<(CutBuf<B>, Option<MadeBuf<B>>), Want> {
+        if len > OWN_UPLOAD {
+            return match made {
+                Some(MadeBuf::Own(buffer, data)) => Ok(((buffer, 0, data, None), None)),
+                _ => Err(Want::Own(len)),
+            };
+        }
+        let len16 = len.next_multiple_of(16);
+        if let Some(a) = self.active.as_mut() {
+            if a.used + len16 <= UPLOAD {
+                let at = a.used;
+                a.used += len16;
+                a.writing += 1;
+                a.last_used = now;
+                let ptr = a.data.wrapping_add(at as usize);
+                return Ok(((a.buffer.clone(), at, ptr, Some(a.id)), made));
+            }
+            // If the active arena itself is completely idle on CPU and GPU, rewind it in place.
+            if a.writing == 0 && a.queued == 0 && a.sent_in <= finished {
+                a.used = len16;
+                a.writing = 1;
+                a.sent_in = 0;
+                a.last_used = now;
+                return Ok(((a.buffer.clone(), 0, a.data, Some(a.id)), made));
+            }
+        }
+        // Try recycling a finished 16 MiB arena from `retired` (`writing == 0 &&
+        // queued == 0 && sent_in <= finished`) before allocating a new one.
+        if let Some(idx) = self
+            .retired
+            .iter()
+            .position(|a| a.writing == 0 && a.queued == 0 && a.sent_in <= finished)
+        {
+            let mut recycled = self.retired.swap_remove(idx);
+            if let Some(mut old) = self.active.take() {
+                old.last_used = now;
+                self.retired.push(old);
+            }
+            recycled.used = len16;
+            recycled.writing = 1;
+            recycled.queued = 0;
+            recycled.sent_in = 0;
+            recycled.last_used = now;
+            let cut = (recycled.buffer.clone(), 0, recycled.data, Some(recycled.id));
+            self.active = Some(recycled);
+            return Ok((cut, made));
+        }
+        match made {
+            Some(MadeBuf::Upload(buffer, data)) => {
+                if let Some(mut old) = self.active.take() {
+                    old.last_used = now;
+                    self.retired.push(old);
+                }
+                self.next_id += 1;
+                let id = self.next_id;
+                let arena = UploadArena {
+                    id,
+                    buffer: buffer.clone(),
+                    data,
+                    used: len16,
+                    writing: 1,
+                    queued: 0,
+                    sent_in: 0,
+                    last_used: now,
+                };
+                self.active = Some(arena);
+                Ok(((buffer, 0, data, Some(id)), None))
+            }
+            _ => Err(Want::Upload),
+        }
+    }
+
+    fn finish_write(&mut self, arena_id: Option<u64>, queued_copy: bool, now: std::time::Instant) {
+        let Some(id) = arena_id else { return };
+        if let Some(a) = self.active.as_mut().filter(|a| a.id == id) {
+            a.writing = a.writing.saturating_sub(1);
+            if queued_copy {
+                a.queued += 1;
+            }
+            a.last_used = now;
+            return;
+        }
+        if let Some(a) = self.retired.iter_mut().find(|a| a.id == id) {
+            a.writing = a.writing.saturating_sub(1);
+            if queued_copy {
+                a.queued += 1;
+            }
+            a.last_used = now;
+        }
+    }
+
+    fn on_take(&mut self, sent_in: u64, now: std::time::Instant) {
+        for a in self.active.iter_mut().chain(self.retired.iter_mut()) {
+            if a.queued > 0 {
+                a.sent_in = a.sent_in.max(sent_in);
+                a.queued = 0;
+                a.last_used = now;
+            }
+        }
+    }
+
+    fn trim_idle(&mut self, finished: u64, now: std::time::Instant, idle_timeout: std::time::Duration) -> Vec<B> {
+        let mut dropped = Vec::new();
+        let mut ready_kept = 0usize;
+        let mut i = 0;
+        while i < self.retired.len() {
+            let a = &self.retired[i];
+            let ready = a.writing == 0 && a.queued == 0 && a.sent_in <= finished;
+            let expired = ready && now.saturating_duration_since(a.last_used) >= idle_timeout;
+            let excess = ready && ready_kept >= UPLOAD_POOL_MAX;
+            if expired || excess {
+                dropped.push(self.retired.swap_remove(i).buffer);
+            } else {
+                if ready {
+                    ready_kept += 1;
+                }
+                i += 1;
+            }
+        }
+        if let Some(a) = &self.active
+            && a.writing == 0
+            && a.queued == 0
+            && a.sent_in <= finished
+            && now.saturating_duration_since(a.last_used) >= idle_timeout
+            && let Some(a) = self.active.take()
+        {
+            dropped.push(a.buffer);
+        }
+        dropped
+    }
+
+    fn earliest_last_used(&self) -> Option<std::time::Instant> {
+        self.active
+            .iter()
+            .chain(self.retired.iter())
+            .map(|a| a.last_used)
+            .min()
+    }
+}
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
@@ -590,38 +837,64 @@ fn make_upload(want: Want) -> Option<Made> {
     Some(match want {
         Want::Own(len) => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
-            Made::Own(buffer, data)
+            MadeBuf::Own(buffer, data)
         }
         Want::Upload => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
             crate::host::name(&buffer, || "the pieces' upload memory".into());
-            Made::Upload(Upload { buffer, data, used: 0 })
+            MadeBuf::Upload(buffer, data)
         }
     })
 }
 
 /// `len` bytes of upload memory: the buffer, the offset in it, where the
-/// CPU writes them. `STATE` protects the table only: memory to be made (a
-/// new upload buffer, or a buffer of its own over [`OWN_UPLOAD`]) is made
-/// with the lock let go ([`make_upload`]), so that a submission's [`take`]
-/// is not held up by a creation; then the lock is taken again and the cut
-/// made with the new memory, which replaces the current buffer only if that
-/// still lacks room (another cut may have made one meanwhile; the spare is
-/// let go after the lock).
+/// CPU writes them, and the shared arena id. `STATE` protects the table only:
+/// memory to be made (a new 16 MiB upload arena, or a buffer of its own over
+/// [`OWN_UPLOAD`]) is made with `STATE` let go ([`make_upload`]), serialized
+/// by [`ARENA_MAKE`] for shared arenas to avoid multi-thread thundering herds.
 fn upload(len: u64) -> Option<Cut> {
+    let now = std::time::Instant::now();
+    let finished = crate::host::submissions().1;
     let want = {
-        let mut g = state();
-        match g.get_or_insert_with(State::default).cut(len, None) {
-            Ok((cut, _)) => return Some(cut),
+        let mut g = state_write();
+        let s = g.get_or_insert_with(State::default);
+        match s.uploads.cut(len, None, finished, now) {
+            Ok((cut, _)) => {
+                s.sync_upload_trim_hint(now);
+                return Some(cut);
+            }
             Err(want) => want,
         }
     };
+    let _arena_guard = matches!(want, Want::Upload)
+        .then(|| ARENA_MAKE.lock().unwrap_or_else(|e| e.into_inner()));
+    if matches!(want, Want::Upload) {
+        let now = std::time::Instant::now();
+        let finished = crate::host::submissions().1;
+        let mut g = state_write();
+        let s = g.get_or_insert_with(State::default);
+        if let Ok((cut, _)) = s.uploads.cut(len, None, finished, now) {
+            s.sync_upload_trim_hint(now);
+            return Some(cut);
+        }
+    }
     let made = make_upload(want)?;
-    let mut g = state();
-    let (cut, spare) = g.get_or_insert_with(State::default).cut(len, Some(made)).ok()?;
-    drop(g);
+    let now = std::time::Instant::now();
+    let finished = crate::host::submissions().1;
+    let (res, spare) = {
+        let mut g = state_write();
+        let s = g.get_or_insert_with(State::default);
+        match s.uploads.cut(len, Some(made), finished, now) {
+            Ok((cut, spare)) => {
+                s.sync_upload_trim_hint(now);
+                (Some(cut), spare)
+            }
+            Err(_) => (None, None),
+        }
+    };
+    drop(_arena_guard);
     drop(spare);
-    Some(cut)
+    res
 }
 
 /// `n` units from the first free run that has them.
@@ -671,8 +944,11 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     }
     if !crate::pager::in_arena(system, len.max(1)) {
         // The object was made before, over memory in the arena, and not
-        // ended since: that piece is not its any more.
-        if let Some(s) = state().as_mut()
+        // ended since: that piece is not its any more. Fast read-only check
+        // avoids `STATE.write()` for ordinary non-arena buffers.
+        let has_old = state_read().as_ref().is_some_and(|s| s.by_object.contains_key(&object));
+        if has_old
+            && let Some(s) = state_write().as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
             s.release(old);
@@ -684,70 +960,201 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
+    let spec = PieceSpec { object, vtable, system, len, bind, kind };
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
-    let settled_drop;
-    let (address, id) = {
-        let mut g = state();
-        let s = g.get_or_insert_with(State::default);
-        settled_drop = s.settle();
-        // The same object made again with no end between: its piece is
-        // not the title's any more.
-        if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
-            add(REMADE, 1);
-        }
-        let meeting = s.meeting(system, system + len.max(1));
-        let over = !meeting.is_empty();
-        if over {
-            add(OVER_LIVE, 1);
-            let twice: usize = meeting
-                .iter()
-                .filter_map(|a| s.pieces.get(a))
-                .map(|p| (system + len).min(p.system + p.used).saturating_sub(system.max(p.system)))
-                .max()
-                .unwrap_or(0);
-            add(OVER_BYTES, twice as u64);
-            #[cfg(feature = "diagnostics")]
-            for old in &meeting {
-                if let Some(p) = s.pieces.get(old) {
-                    made_over(*old, p, s.next_id, object, vtable, system, len, bind);
-                }
+    let (address, id) = if plen > OWN {
+        let size = (plen + TAIL).next_multiple_of(1 << 16);
+        let slots = size.div_ceil(LARGE) as u32;
+        let (slot, settled_drop) = {
+            let mut g = state_write();
+            let s = g.get_or_insert_with(State::default);
+            let settled_drop = s.settle();
+            if let Some(&old) = s.by_object.get(&object) {
+                s.release(old);
+                add(REMADE, 1);
             }
+            (s.reserve_slots(slots), settled_drop)
+        };
+        if !settled_drop.is_empty() {
+            crate::host::reap_now(0, settled_drop);
         }
-        let Some((slot, offset, span)) = s.room(plen) else {
+        let Some(slot) = slot else {
             add(REFUSED, 1);
             return None;
         };
-        let address = slot_address(slot) + offset;
-        s.next_id += 1;
-        let id = s.next_id;
-        s.pieces.insert(
-            address,
-            Piece {
-                id,
-                slot,
-                offset,
-                len: plen,
-                system,
-                used: len,
-                object,
-                bind,
-                kind,
-                written: false,
-                span,
-                #[cfg(feature = "diagnostics")]
-                bound: false,
-            },
-        );
-        for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-            s.by_system.entry(part).or_default().push(address);
+        let Some((resource, _)) = create_piece_buffer(size, false) else {
+            if let Some(s) = state_write().as_mut() {
+                s.unreserve_slots(slot, slots);
+            }
+            add(REFUSED, 1);
+            return None;
+        };
+        publish_shadow(slot, slots, size, false, &resource);
+        let mut g = state_write();
+        let s = g.get_or_insert_with(State::default);
+        s.buffers.insert(slot, Buffer { resource, slots, free: None, sparse: None });
+        s.own_made += 1;
+        add(OWN_MADE, 1);
+        s.insert_piece(slot, 0, plen, None, spec)
+    } else {
+        let n = (plen / UNIT) as u32;
+        enum TryRoom {
+            Done(u64, u64),
+            NeedSpan(u32, u32, Arc<crate::sparse::Sparse>),
+            NeedGrow,
         }
-        s.by_object.insert(object, address);
-        (address, id)
+        let (try_room, settled_drop) = {
+            let mut g = state_write();
+            let s = g.get_or_insert_with(State::default);
+            let settled_drop = s.settle();
+            if let Some(&old) = s.by_object.get(&object) {
+                s.release(old);
+                add(REMADE, 1);
+            }
+            match s.take_existing_units(n) {
+                Some((slot, first, None)) => {
+                    let (addr, id) = s.insert_piece(slot, u64::from(first) * UNIT, plen, None, spec);
+                    (TryRoom::Done(addr, id), settled_drop)
+                }
+                Some((slot, first, Some(sparse))) => (TryRoom::NeedSpan(slot, first, sparse), settled_drop),
+                None => (TryRoom::NeedGrow, settled_drop),
+            }
+        };
+        if !settled_drop.is_empty() {
+            crate::host::reap_now(0, settled_drop);
+        }
+        match try_room {
+            TryRoom::Done(addr, id) => (addr, id),
+            TryRoom::NeedSpan(slot, first, sparse) => {
+                let offset = u64::from(first) * UNIT;
+                match sparse.span(offset, plen) {
+                    Some(span) => {
+                        let mut g = state_write();
+                        let s = g.get_or_insert_with(State::default);
+                        s.insert_piece(slot, offset, plen, Some(span), spec)
+                    }
+                    None => {
+                        if let Some(s) = state_write().as_mut()
+                            && let Some(free) = s.buffers.get_mut(&slot).and_then(|b| b.free.as_mut())
+                        {
+                            give(free, first, n);
+                        }
+                        add(NO_BUFFER, 1);
+                        add(REFUSED, 1);
+                        return None;
+                    }
+                }
+            }
+            TryRoom::NeedGrow => {
+                // Serialize concurrent 256 MiB large-buffer growth and re-check room
+                // after acquiring `GROW_LOCK` so only one thread creates a new buffer.
+                let _grow = GROW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                enum GrowPlan {
+                    Done(u64, u64),
+                    NeedSpan(u32, u32, Arc<crate::sparse::Sparse>),
+                    CreateAt(u32),
+                    NoSlot,
+                }
+                let (plan, settled_drop2) = {
+                    let mut g = state_write();
+                    let s = g.get_or_insert_with(State::default);
+                    let settled_drop2 = s.settle();
+                    match s.take_existing_units(n) {
+                        Some((slot, first, None)) => {
+                            let (addr, id) = s.insert_piece(slot, u64::from(first) * UNIT, plen, None, spec);
+                            (GrowPlan::Done(addr, id), settled_drop2)
+                        }
+                        Some((slot, first, Some(sparse))) => (GrowPlan::NeedSpan(slot, first, sparse), settled_drop2),
+                        None => match s.reserve_slots(1) {
+                            Some(slot) => (GrowPlan::CreateAt(slot), settled_drop2),
+                            None => (GrowPlan::NoSlot, settled_drop2),
+                        },
+                    }
+                };
+                if !settled_drop2.is_empty() {
+                    crate::host::reap_now(0, settled_drop2);
+                }
+                match plan {
+                    GrowPlan::Done(addr, id) => {
+                        drop(_grow);
+                        (addr, id)
+                    }
+                    GrowPlan::NeedSpan(slot, first, sparse) => {
+                        drop(_grow);
+                        let offset = u64::from(first) * UNIT;
+                        match sparse.span(offset, plen) {
+                            Some(span) => {
+                                let mut g = state_write();
+                                let s = g.get_or_insert_with(State::default);
+                                s.insert_piece(slot, offset, plen, Some(span), spec)
+                            }
+                            None => {
+                                if let Some(s) = state_write().as_mut()
+                                    && let Some(free) = s.buffers.get_mut(&slot).and_then(|b| b.free.as_mut())
+                                {
+                                    give(free, first, n);
+                                }
+                                add(NO_BUFFER, 1);
+                                add(REFUSED, 1);
+                                return None;
+                            }
+                        }
+                    }
+                    GrowPlan::NoSlot => {
+                        drop(_grow);
+                        add(REFUSED, 1);
+                        return None;
+                    }
+                    GrowPlan::CreateAt(slot) => {
+                        let Some((resource, sparse)) = create_piece_buffer(LARGE, true) else {
+                            if let Some(s) = state_write().as_mut() {
+                                s.unreserve_slots(slot, 1);
+                            }
+                            drop(_grow);
+                            add(REFUSED, 1);
+                            return None;
+                        };
+                        publish_shadow(slot, 1, LARGE, true, &resource);
+                        let span = match &sparse {
+                            Some(sp) => match sp.span(0, plen) {
+                                Some(span) => Some(span),
+                                None => {
+                                    let mut g = state_write();
+                                    let s = g.get_or_insert_with(State::default);
+                                    s.buffers.insert(
+                                        slot,
+                                        Buffer { resource, slots: 1, free: Some(BTreeMap::from([(0, UNITS)])), sparse },
+                                    );
+                                    s.large_made += 1;
+                                    add(LARGE_MADE, 1);
+                                    drop(g);
+                                    drop(_grow);
+                                    add(NO_BUFFER, 1);
+                                    add(REFUSED, 1);
+                                    return None;
+                                }
+                            },
+                            None => None,
+                        };
+                        let mut free = BTreeMap::new();
+                        if UNITS > n {
+                            free.insert(n, UNITS - n);
+                        }
+                        let res = {
+                            let mut g = state_write();
+                            let s = g.get_or_insert_with(State::default);
+                            s.buffers.insert(slot, Buffer { resource, slots: 1, free: Some(free), sparse });
+                            s.large_made += 1;
+                            add(LARGE_MADE, 1);
+                            s.insert_piece(slot, 0, plen, span, spec)
+                        };
+                        drop(_grow);
+                        res
+                    }
+                }
+            }
+        }
     };
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -761,7 +1168,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
 /// The piece made at `address` was not used after all (the title's
 /// creation failed after it): released at once.
 pub fn unmade(address: u64) {
-    let mut g = state();
+    let mut g = state_write();
     if let Some(s) = g.as_mut() {
         s.release(address);
     }
@@ -775,7 +1182,14 @@ pub fn ended(object: usize, system: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
+    let has = state_read().as_ref().is_some_and(|s| s.by_object.contains_key(&object));
+    if !has {
+        if crate::pager::in_arena(system, 1) {
+            add(ENDED_NO_PIECE, 1);
+        }
+        return;
+    }
+    let mut g = state_write();
     let Some(s) = g.as_mut() else { return };
     match s.by_object.get(&object).copied() {
         Some(address) => {
@@ -796,7 +1210,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     }
     wait_for_room(len as u64);
     let upload = upload(len as u64);
-    let Some((buffer, offset, data)) = upload else {
+    let Some((buffer, offset, data, arena_id)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
         release_room(len as u64);
@@ -807,34 +1221,49 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if !crate::host::read_title(system as *const u8, into) {
         add(UNREADABLE, 1);
     }
-    let mut g = state();
-    let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
-        return;
+    let now = std::time::Instant::now();
+    let missing = {
+        let mut g = state_write();
+        let s = g.get_or_insert_with(State::default);
+        let to = s
+            .pieces
+            .get(&address)
+            .filter(|p| p.id == id)
+            .and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)));
+        match to {
+            Some((to, offset_in)) => {
+                s.uploads.finish_write(arena_id, true, now);
+                s.copies.push(crate::host::CopyUp {
+                    class: crate::host::CopyClass::Pieces,
+                    to,
+                    from: buffer,
+                    offset,
+                    at: offset_in + at,
+                    len: len as u64,
+                });
+                HAS_COPIES.store(true, Ordering::Release);
+                false
+            }
+            None => {
+                s.uploads.finish_write(arena_id, false, now);
+                true
+            }
+        }
     };
-    let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
-        class: crate::host::CopyClass::Pieces,
-        to,
-        from: buffer,
-        offset,
-        at: offset_in + at,
-        len: len as u64,
-    });
-    HAS_COPIES.store(true, Ordering::Release);
+    if missing {
+        release_room(len as u64);
+    }
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
+    let mut g = upload_bytes();
+    let busy = |bytes: u64| bytes > 0 && bytes + len > MOST;
+    if busy(*g) {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
+        while busy(*g) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 add(WAIT_TIMEOUTS, 1);
@@ -843,31 +1272,38 @@ fn wait_for_room(len: u64) {
             g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    *g += len;
 }
 
 fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
+    let mut g = upload_bytes();
+    *g = g.saturating_sub(len);
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
+    let finished = crate::host::submissions().1;
+    let now_tenths = crate::host::moment() & 0xffff_ffff;
     if !HAS_COPIES.load(Ordering::Acquire)
-        && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
+        && NEXT_REST.load(Ordering::Acquire) > finished
+        && UPLOAD_TRIM_AT_TENTHS.load(Ordering::Acquire) > now_tenths
     {
         return Vec::new();
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    let settled_drop = s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
-    drop(g);
+    let now = std::time::Instant::now();
+    let (copies, settled_drop, had) = {
+        let mut g = state_write();
+        let Some(s) = g.as_mut() else { return Vec::new() };
+        let copies = std::mem::take(&mut s.copies);
+        HAS_COPIES.store(false, Ordering::Release);
+        if !copies.is_empty() {
+            s.uploads.on_take(crate::host::started(), now);
+        }
+        let settled_drop = s.settle();
+        let had = std::mem::replace(&mut *upload_bytes(), 0);
+        (copies, settled_drop, had)
+    };
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
@@ -885,18 +1321,17 @@ pub(crate) fn filled(system: usize, len: usize) {
         return;
     }
     let found: Vec<(u64, u64, usize, usize, u64)> = {
-        let mut g = state();
-        let Some(s) = g.as_mut() else { return };
+        let g = state_read();
+        let Some(s) = g.as_ref() else { return };
         let (a, b) = (system, system + len);
         let meeting = s.meeting(a, b);
         meeting
             .into_iter()
             .filter_map(|address| {
-                let p = s.pieces.get_mut(&address)?;
+                let p = s.pieces.get(&address)?;
                 #[cfg(feature = "diagnostics")]
-                if p.bound {
+                if p.bound.swap(false, Relaxed) {
                     add(FILLED_BOUND, 1);
-                    p.bound = false;
                 }
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
@@ -920,7 +1355,7 @@ pub(crate) fn released(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
+    let mut g = state_write();
     let Some(s) = g.as_mut() else { return };
     for address in s.meeting(system, system + len.max(1)) {
         s.release(address);
@@ -940,11 +1375,10 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
-        if let Some(s) = state().as_mut()
-            && let Some(address) = s.at(address).map(|(a, _)| *a)
-            && let Some(p) = s.pieces.get_mut(&address)
+        if let Some(s) = state_read().as_ref()
+            && let Some((_, p)) = s.at(address)
         {
-            p.bound = true;
+            p.bound.store(true, Relaxed);
         }
     }
     shadow
@@ -968,7 +1402,7 @@ pub fn system(address: u64) -> Option<u64> {
     if !holds(address, 1) {
         return None;
     }
-    let g = state();
+    let g = state_read();
     let (a, p) = g.as_ref()?.at(address)?;
     Some(p.system as u64 + (address - a))
 }
@@ -1001,13 +1435,13 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if !holds(at, len) {
         return at;
     }
-    let g = state();
+    let g = state_read();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
         return at;
     };
     add(READS + reader as usize, 1);
-    if p.written {
+    if p.written.load(Ordering::Acquire) {
         add(READS_WRITTEN + reader as usize, 1);
     }
     p.system as u64 + (at - a)
@@ -1020,12 +1454,12 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     if !holds(at, len) {
         return Some(at);
     }
-    let g = state();
+    let g = state_read();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
         return Some(at);
     };
-    if p.written {
+    if p.written.load(Ordering::Acquire) {
         return None;
     }
     add(READS + reader as usize, 1);
@@ -1037,14 +1471,13 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 /// Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    let Some(a) = s.at(address).map(|(a, _)| *a) else {
+    let g = state_read();
+    let Some(s) = g.as_ref() else { return };
+    let Some((_, p)) = s.at(address) else {
         add(WRITES_NO_PIECE, 1);
         return;
     };
-    let Some(p) = s.pieces.get_mut(&a) else { return };
-    p.written = true;
+    p.written.store(true, Ordering::Release);
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -1106,7 +1539,7 @@ pub(crate) fn ours(at: usize, len: usize, kind: Ours) {
     if RANGE[1].load(Relaxed) == 0 || !crate::pager::in_arena(at, len.max(1)) {
         return;
     }
-    let meets = state().as_ref().is_some_and(|s| !s.meeting(at, at + len.max(1)).is_empty());
+    let meets = state_read().as_ref().is_some_and(|s| !s.meeting(at, at + len.max(1)).is_empty());
     if meets {
         add(OURS + kind as usize, 1);
     }
@@ -1121,7 +1554,7 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
     }
-    let g = state();
+    let g = state_read();
     let s = g.as_ref()?;
     let Some(&address) = s.by_object.get(&object) else {
         add(ALIAS_NO_PIECE, 1);
@@ -1142,7 +1575,7 @@ pub(crate) fn header(header: u64, vb: u64) {
     if !holds(vb, 1) {
         return;
     }
-    let g = state();
+    let g = state_read();
     let Some(s) = g.as_ref() else { return };
     let same = match (s.at(header), s.at(vb)) {
         (Some((a, _)), Some((b, _))) => a == b,
@@ -1395,16 +1828,16 @@ pub(crate) fn report(frames: f64) {
     let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let per = |i: usize| c[i] as f64 / frames;
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
-    let (live, live_bytes, large, own, resting, waiting) = state().as_ref().map_or((0, 0, 0, 0, 0, 0), |s| {
+    let (live, live_bytes, large, own, resting) = state_read().as_ref().map_or((0, 0, 0, 0, 0), |s| {
         (
             s.pieces.len(),
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
         )
     });
+    let waiting = *upload_bytes();
     tracing::debug!(
         "  pieces per frame: made {:.2} placed, {:.2} vertex copies, {:.2} other ({:.2} MB, {:.2} ms on the making \
          threads); vertex copies' fills {:.2} ({:.3} MB), fills with no piece {:.2}; copies sent up {:.2} ({:.2} MB); \
@@ -1449,7 +1882,7 @@ pub(crate) fn report(frames: f64) {
     // What the live pieces would hold with memory in steps of each size:
     // the steps any piece lies on (the pieces are in address order).
     const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
-    let on_steps: [u64; 4] = state().as_ref().map_or([0; 4], |s| {
+    let on_steps: [u64; 4] = state_read().as_ref().map_or([0; 4], |s| {
         let mut held = [0u64; 4];
         let mut next = [0u64; 4];
         for (&address, p) in &s.pieces {
@@ -1557,5 +1990,127 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{MadeBuf, OWN_UPLOAD, UPLOAD, UPLOAD_IDLE_SECS, UPLOAD_POOL_MAX, UploadPool, Want};
+
+    #[test]
+    fn upload_arena_size_fits_four_per_64mib_bucket() {
+        assert_eq!(UPLOAD, 16 << 20);
+        assert_eq!((64 << 20) / UPLOAD, 4);
+    }
+
+    #[test]
+    fn upload_pool_recycles_finished_arenas_and_respects_inflight_writers_and_gpu() {
+        let mut pool: UploadPool<u32> = UploadPool::default();
+        let t0 = Instant::now();
+        let ptr = std::ptr::null_mut();
+
+        // First cut needs a new 16 MiB arena.
+        assert!(matches!(pool.cut(6 << 20, None, 0, t0), Err(Want::Upload)));
+        let ((b1, off1, _, id1), spare) = pool
+            .cut(6 << 20, Some(MadeBuf::Upload(1, ptr)), 0, t0)
+            .expect("first arena");
+        assert!(spare.is_none());
+        assert_eq!((b1, off1), (1, 0));
+
+        // Second cut fits inside the same active arena.
+        let ((b1b, off1b, _, id1b), _) = pool.cut(6 << 20, None, 0, t0).expect("fits in active");
+        assert_eq!((b1b, off1b, id1b), (1, 6 << 20, id1));
+
+        // Third cut (6 MiB) overflows 16 MiB while both cuts are still writing: must allocate arena 2.
+        assert!(matches!(pool.cut(6 << 20, None, 0, t0), Err(Want::Upload)));
+        let ((b2, off2, _, id2), _) = pool
+            .cut(6 << 20, Some(MadeBuf::Upload(2, ptr)), 0, t0)
+            .expect("second arena");
+        assert_eq!((b2, off2), (2, 0));
+        assert_ne!(id1, id2);
+
+        // Writer 1a finishes and queues copy; writer 1b is STILL writing!
+        pool.finish_write(id1, true, t0);
+        // Submission 5 drains copies (tags arena 1 with sent_in=5, queued=0, but writing is still 1).
+        pool.on_take(5, t0);
+        // Even with finished=5, arena 1 CANNOT be recycled while writer 1b is still writing!
+        pool.finish_write(id2, true, t0);
+        pool.on_take(5, t0);
+        // Fill arena 2 (6 + 6 = 12 MiB; next 6 MiB overflows arena 2).
+        let _ = pool.cut(6 << 20, None, 5, t0).expect("fits in arena 2");
+        assert!(matches!(pool.cut(6 << 20, None, 5, t0), Err(Want::Upload)));
+
+        // Now writer 1b finishes AFTER submission 5 and queues its copy (`queued == 1`)!
+        pool.finish_write(id1, true, t0);
+        // Still CANNOT recycle arena 1 while its late copy is queued (`queued == 1`)!
+        assert!(matches!(pool.cut(6 << 20, None, 5, t0), Err(Want::Upload)));
+
+        // Submission 6 drains that late copy -> sent_in becomes 6.
+        pool.on_take(6, t0);
+        // Still CANNOT recycle when finished == 5 (< sent_in == 6).
+        assert!(matches!(pool.cut(6 << 20, None, 5, t0), Err(Want::Upload)));
+
+        // Once GPU finishes submission 6 (finished == 6 >= sent_in == 6), arena 1 IS recycled at offset 0!
+        let ((recycled_buf, recycled_off, _, recycled_id), _) =
+            pool.cut(6 << 20, None, 6, t0).expect("must recycle finished arena 1");
+        assert_eq!((recycled_buf, recycled_off, recycled_id), (1, 0, id1));
+
+        // Own buffer (> OWN_UPLOAD) bypasses shared arenas.
+        assert!(matches!(pool.cut(OWN_UPLOAD + 16, None, 6, t0), Err(Want::Own(_))));
+        let ((own_buf, own_off, _, own_id), _) = pool
+            .cut(OWN_UPLOAD + 16, Some(MadeBuf::Own(99, ptr)), 6, t0)
+            .expect("own buffer");
+        assert_eq!((own_buf, own_off, own_id), (99, 0, None));
+    }
+
+    #[test]
+    fn upload_pool_rewinds_idle_active_arena_and_trims_after_idle_timeout() {
+        let mut pool: UploadPool<u32> = UploadPool::default();
+        let t0 = Instant::now();
+        let ptr = std::ptr::null_mut();
+
+        let ((b1, _, _, id1), _) = pool
+            .cut(5 << 20, Some(MadeBuf::Upload(1, ptr)), 0, t0)
+            .expect("arena 1");
+        let _ = pool.cut(5 << 20, None, 0, t0).expect("fill arena 1 to 10 MiB");
+        assert_eq!(b1, 1);
+        pool.finish_write(id1, true, t0);
+        pool.finish_write(id1, true, t0);
+        pool.on_take(1, t0);
+
+        // Active arena is at 10 MiB, finished on GPU (finished=1 >= sent_in=1):
+        // an 8 MiB cut doesn't fit in remaining 6 MiB, so it rewinds arena 1 in place to offset 0!
+        let ((b1_again, off, _, id1_again), _) = pool.cut(8 << 20, None, 1, t0).expect("in-place rewind");
+        assert_eq!((b1_again, off, id1_again), (1, 0, id1));
+        assert!(pool.retired.is_empty());
+
+        pool.finish_write(id1, true, t0);
+        pool.on_take(2, t0);
+
+        let timeout = Duration::from_secs(UPLOAD_IDLE_SECS);
+        // Before timeout -> not trimmed.
+        assert!(pool.trim_idle(2, t0 + Duration::from_secs(UPLOAD_IDLE_SECS - 1), timeout).is_empty());
+        // Still in flight on GPU (finished=1 < sent_in=2) -> NEVER trimmed even past timeout!
+        assert!(pool.trim_idle(1, t0 + timeout + Duration::from_secs(5), timeout).is_empty());
+        // Finished and past ~30s idle timeout -> trimmed cleanly!
+        assert_eq!(pool.trim_idle(2, t0 + timeout, timeout), vec![1]);
+        assert!(pool.active.is_none());
+
+        // Excess finished retired arenas above UPLOAD_POOL_MAX are trimmed immediately.
+        for i in 1..=(UPLOAD_POOL_MAX as u32 + 2) {
+            let ((_, _, _, id), _) = pool
+                .cut(8 << 20, Some(MadeBuf::Upload(10 + i, ptr)), 0, t0)
+                .expect("burst arena");
+            let _ = pool.cut(8 << 20, None, 0, t0).expect("fill burst arena");
+            pool.finish_write(id, true, t0);
+            pool.finish_write(id, true, t0);
+        }
+        pool.on_take(10, t0);
+        // All retired arenas finished at sub 10; excess over UPLOAD_POOL_MAX are dropped now.
+        let trimmed = pool.trim_idle(10, t0, timeout);
+        assert_eq!(trimmed.len(), 1);
+        assert_eq!(pool.retired.len(), UPLOAD_POOL_MAX);
     }
 }

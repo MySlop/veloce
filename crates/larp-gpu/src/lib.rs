@@ -172,9 +172,9 @@ mod writers;
 
 pub use host::{
     WindowMessageHandler, alt_enter, device_removed, dispatch_presenter_message, erase_background,
-    is_title_window, log_removal_context, on_alt_enter, on_every_report, on_failure,
-    on_frame_thread, on_presenter_message, on_report, on_wine, presentation_hwnd, set_borderless,
-    window_destroyed,
+    is_title_window, log_removal_context, on_alt_enter, on_background_thread, on_every_report,
+    on_failure, on_frame_thread, on_presenter_message, on_report, on_wine, presentation_hwnd,
+    set_borderless, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;

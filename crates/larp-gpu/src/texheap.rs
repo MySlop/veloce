@@ -64,6 +64,7 @@ unsafe extern "C" {
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
+        created_block: *mut u8,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
@@ -75,6 +76,7 @@ unsafe extern "C" {
         size: *mut u64,
         len: *mut u64,
         fuller: *mut i32,
+        pool: *mut i32,
     ) -> i32;
     fn larp_d3d12ma_piece(
         heaps: *mut c_void,
@@ -87,6 +89,7 @@ unsafe extern "C" {
         heap: *mut *mut c_void,
         offset: *mut u64,
         how: *mut u32,
+        created_block: *mut u8,
     ) -> HRESULT;
     fn larp_d3d12ma_attach(piece: *mut c_void, texture: *mut c_void) -> HRESULT;
     fn larp_d3d12ma_let_go(piece: *mut c_void);
@@ -104,6 +107,8 @@ pub(crate) struct Where {
     /// Another heap of its pool holds more and has its piece's room left
     /// (perhaps in pieces).
     pub(crate) fuller: bool,
+    /// The pool index (0: non-RT/DS, 1: RT/DS, 2: 4 KiB small), or -1 if unknown.
+    pub(crate) pool: i32,
 }
 
 /// Where `texture` lies, if in a heap of the pools (not one of its own, nor
@@ -111,13 +116,22 @@ pub(crate) struct Where {
 /// room (a pass over the heaps), else that is false.
 pub(crate) fn where_is(texture: &ID3D12Resource, fuller: bool) -> Option<Where> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
-    let mut w = Where { heap: 0, used: 0, size: 0, len: 0, fuller: false };
+    let mut w = Where { heap: 0, used: 0, size: 0, len: 0, fuller: false, pool: -1 };
     let mut found = 0;
     let asked: *mut i32 = if fuller { &mut found } else { std::ptr::null_mut() };
     // SAFETY: the allocator is live for the run; a live texture; the out
     // pointers are ours (`asked` null: no pass).
     let pooled = unsafe {
-        larp_d3d12ma_where(allocator.0, texture.as_raw(), &mut w.heap, &mut w.used, &mut w.size, &mut w.len, asked)
+        larp_d3d12ma_where(
+            allocator.0,
+            texture.as_raw(),
+            &mut w.heap,
+            &mut w.used,
+            &mut w.size,
+            &mut w.len,
+            asked,
+            &mut w.pool,
+        )
     };
     w.fuller = found != 0;
     (pooled != 0).then_some(w)
@@ -256,6 +270,10 @@ pub(crate) fn texture(
     let strict = STRICT.with(std::cell::Cell::get);
     let grow: i32 = if strict.is_some() { 2 } else { crate::cardmem::may_grow(block()).into() };
     let (away, more_than) = strict.unwrap_or((0, 0));
+    let perf = crate::perflog::is_enabled();
+    let t0 = if perf { crate::perflog::rdtsc_now() } else { 0 };
+    let mut created_block = 0u8;
+    let created_ptr: *mut u8 = if perf { &mut created_block } else { std::ptr::null_mut() };
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -271,8 +289,13 @@ pub(crate) fn texture(
             &mut bytes,
             &mut how,
             &mut saved,
+            created_ptr,
         )
     };
+    if perf && created_block != 0 {
+        let elapsed_us = crate::perflog::rdtsc_delta_ns(t0) / 1000;
+        crate::perflog::note_tex_alloc_us(elapsed_us, 1);
+    }
     if made.is_err() || texture.is_null() {
         // A move finding no room, or none fuller, is no error ([`strict`]).
         if grow == 2 {
@@ -477,6 +500,10 @@ fn piece_for(
         }
     }
     let (mut piece, mut heap, mut offset, mut how) = (std::ptr::null_mut(), std::ptr::null_mut(), 0u64, 0u32);
+    let perf = crate::perflog::is_enabled();
+    let t0 = if perf { crate::perflog::rdtsc_now() } else { 0 };
+    let mut created_block = 0u8;
+    let created_ptr: *mut u8 = if perf { &mut created_block } else { std::ptr::null_mut() };
     // SAFETY: the allocator is live; the out pointers are ours.
     let taken = unsafe {
         larp_d3d12ma_piece(
@@ -490,8 +517,13 @@ fn piece_for(
             &mut heap,
             &mut offset,
             &mut how,
+            created_ptr,
         )
     };
+    if perf && created_block != 0 {
+        let elapsed_us = crate::perflog::rdtsc_delta_ns(t0) / 1000;
+        crate::perflog::note_tex_alloc_us(elapsed_us, 1);
+    }
     if taken.is_err() || piece.is_null() {
         desc.Alignment = 0;
         return None;
@@ -651,7 +683,7 @@ mod tests {
                 .ok()
                 .expect("an allocator");
             let mut texture = std::ptr::null_mut();
-            let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+            let (mut bytes, mut how, mut saved, mut created_block) = (0u64, 0u32, 0u64, 0u8);
             // SAFETY: as `super::texture`'s call; a heap may be made (`grow` 1).
             unsafe {
                 larp_d3d12ma_texture(
@@ -666,23 +698,34 @@ mod tests {
                     &mut bytes,
                     &mut how,
                     &mut saved,
+                    &mut created_block,
                 )
             }
             .ok()
             .expect("a texture");
             assert_eq!(how & 3, 0, "placed in a pool's heap (best_fit {best_fit})");
+            assert_eq!(created_block, 1, "first texture in fresh pool creates a block (best_fit {best_fit})");
             // SAFETY: a reference the call gave us.
             let texture = unsafe { ID3D12Resource::from_raw(texture) };
             assert_eq!(counted(), while_alive, "heaps counted while the texture lives (best_fit {best_fit})");
-            let (mut heap, mut used, mut size, mut len) = (0u64, 0u64, 0u64, 0u64);
+            let (mut heap, mut used, mut size, mut len, mut pool) = (0u64, 0u64, 0u64, 0u64, -1i32);
             // SAFETY: the allocator and the texture are live; the out pointers are ours.
             let pooled = unsafe {
                 let no_pass = std::ptr::null_mut();
-                larp_d3d12ma_where(heaps, texture.as_raw(), &mut heap, &mut used, &mut size, &mut len, no_pass)
+                larp_d3d12ma_where(
+                    heaps,
+                    texture.as_raw(),
+                    &mut heap,
+                    &mut used,
+                    &mut size,
+                    &mut len,
+                    no_pass,
+                    &mut pool,
+                )
             };
             assert_eq!(pooled, while_alive, "the packer finds it only where it is counted (best_fit {best_fit})");
             if best_fit == 1 {
-                assert_eq!((used, size), (bytes, super::BLOCK), "its heap holds its bytes alone");
+                assert_eq!((used, size, pool), (bytes, super::BLOCK, 0), "its heap holds its bytes alone");
             }
             drop(texture);
             // (Up to 2 s: a host may destroy a texture a little after its last reference goes.)

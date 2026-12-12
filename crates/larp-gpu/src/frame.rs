@@ -77,6 +77,11 @@ fn current_interval() -> Duration {
     paced(asked, CAP.load(Ordering::Relaxed))
 }
 
+/// The title's current frame-rate cap in frames per second (`0` if uncapped).
+pub(crate) fn cap_fps() -> u32 {
+    CAP.load(Ordering::Relaxed)
+}
+
 /// The title's settings are about to be applied with this cap.
 pub fn set_cap(fps: u32) {
     let mut clock = clock();

@@ -1,4 +1,4 @@
-//! Compact, anomaly-only stutter & session performance logger (`LARP_LOG_PERF`).
+//! Compact, anomaly-only stutter & session performance logger (`LARP_LOG_PERF`, Schema v3).
 //!
 //! Designed for near-zero overhead during normal play:
 //! - Disabled by default (`LARP_LOG_PERF` unset or `0`/`off`/`false`/`no`): a
@@ -8,13 +8,13 @@
 //!   non-blocking bounded channel (`try_send`) to a background writer thread.
 //! - Smooth frames perform zero heap allocations, zero locks, and zero I/O:
 //!   only monotonic atomic counter reads and a fixed 128-bucket stack histogram.
-//! - Hitch frames (`>= LARP_LOG_PERF_MS`, default `45 ms`, or sudden in-world
-//!   jumps `>= LARP_LOG_PERF_JUMP_MS`, default `15 ms`) emit one compact JSONL
-//!   record with exact single-frame deltas, dominant GPU wait reason, cached
-//!   VRAM/Shared RAM figures, and an automatic bottleneck `tag`.
-//! - Every 60 seconds emits a compact `minute` checkpoint; on clean shutdown
-//!   emits a `summary` record with full session percentiles, `1% low`, breakdown
-//!   by tag, peak VRAM/Shared RAM, and top-10 worst in-world hitches.
+//! - Schema v3 adds calibrated `rdtsc` timing (avoiding 36k QPC/frame in `draw.rs`),
+//!   per-frame & per-minute GPU busy % (`CARD_CLOCK_US`), Reflex sleep ms, active
+//!   frame cap, slowest single-list recording time (`rec_max`), full WDDM allocation
+//!   visibility (`heaps.rs` bucket, D3D12MA `CreateBlock`, `CreateCommittedResource`
+//!   fallbacks), `p_send` / `p_mip` sub-breakdowns (`send_flush`/`copy`/`scat`,
+//!   `srv_flips`, `thin_lvl`, `pack_kb`), runtime `env` metadata, and crash/Alt+F4-
+//!   resilient `summary` flushing.
 //!
 //! Uses `LARP_LOG_*` environment variables (already in `RUNTIME_ONLY_PREFIXES`
 //! in `pipeline/manifest.rs`), so toggling it never invalidates shader caches
@@ -30,6 +30,8 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// JSONL telemetry schema version.
+const SCHEMA_VERSION: u32 = 3;
 /// Default hitch duration threshold in milliseconds (tuned for 30 fps play).
 const DEFAULT_HITCH_MS: f64 = 45.0;
 /// Default frame-to-frame jump threshold in milliseconds for in-world micro-stutters.
@@ -58,6 +60,61 @@ const WAIT_BUCKETS: usize = 11;
 const MINUTE_INTERVAL_SECS: u64 = 60;
 
 // ---------------------------------------------------------------------------
+// Calibrated low-overhead x86_64 RDTSC timer (~2 ns vs ~30 ns QPC)
+// ---------------------------------------------------------------------------
+
+/// Fixed-point Q32 multiplier: `ns = ((delta_ticks as u128) * SCALE_Q32) >> 32`.
+static TSC_NS_PER_TICK_Q32: OnceLock<u64> = OnceLock::new();
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn raw_tsc() -> u64 {
+    // SAFETY: RDTSC is always available on x86_64 and reads the invariant TSC.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn calibrate_tsc_q32() -> u64 {
+    let t0 = Instant::now();
+    let c0 = raw_tsc();
+    // Brief 2 ms spin for ~0.2% calibration accuracy (runs once at logger init).
+    while t0.elapsed() < Duration::from_millis(2) {
+        std::hint::spin_loop();
+    }
+    let dt_ns = t0.elapsed().as_nanos().max(1);
+    let dc = raw_tsc().saturating_sub(c0).max(1) as u128;
+    let q32 = (dt_ns << 32) / dc;
+    q32.clamp(1, u64::MAX as u128) as u64
+}
+
+#[inline]
+pub(crate) fn rdtsc_now() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        raw_tsc()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+}
+
+#[inline]
+pub(crate) fn rdtsc_delta_ns(start: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let delta = raw_tsc().saturating_sub(start) as u128;
+        let scale = *TSC_NS_PER_TICK_Q32.get_or_init(calibrate_tsc_q32) as u128;
+        ((delta.saturating_mul(scale)) >> 32) as u64
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        rdtsc_now().saturating_sub(start)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Global enable flag & monotonic hot-path counters
 // ---------------------------------------------------------------------------
 
@@ -72,15 +129,45 @@ pub(crate) const PREP_SPARSE: usize = 4;
 pub(crate) const PREP_CARD: usize = 5;
 const PREP_STAGE_COUNT: usize = 6;
 
+/// Allocation bucket indices (0..12 mirror `heaps::Bucket`; 13..15 cover external WDDM paths).
+pub(crate) const ALLOC_BUCKET_TEX: usize = 13;
+pub(crate) const ALLOC_BUCKET_COMM: usize = 14;
+pub(crate) const ALLOC_BUCKET_SLAB: usize = 15;
+const ALLOC_BUCKETS: usize = 16;
+
 static PREP_US: AtomicU64 = AtomicU64::new(0);
 static PREP_STAGE_US: [AtomicU64; PREP_STAGE_COUNT] = [const { AtomicU64::new(0) }; PREP_STAGE_COUNT];
 static EXEC_US: AtomicU64 = AtomicU64::new(0);
 static REC_US: AtomicU64 = AtomicU64::new(0);
+static REC_MAX_US: AtomicU64 = AtomicU64::new(0);
+static REC_LISTS: AtomicU64 = AtomicU64::new(0);
+static SUBMITS: AtomicU64 = AtomicU64::new(0);
+static GPU_IDLE_US: AtomicU64 = AtomicU64::new(0);
+static REFLEX_SLEEP_US: AtomicU64 = AtomicU64::new(0);
+
 static RT_US: AtomicU64 = AtomicU64::new(0);
 static RT_MAX_US: AtomicU64 = AtomicU64::new(0);
 static RT_PRE_US: AtomicU64 = AtomicU64::new(0);
+
 static ALLOC_US: AtomicU64 = AtomicU64::new(0);
 static HEAPS_MADE: AtomicU64 = AtomicU64::new(0);
+static ALLOC_BUCKET_US: [AtomicU64; ALLOC_BUCKETS] = [const { AtomicU64::new(0) }; ALLOC_BUCKETS];
+static TEX_ALLOC_US: AtomicU64 = AtomicU64::new(0);
+static TEX_HEAPS_MADE: AtomicU64 = AtomicU64::new(0);
+static COMM_ALLOC_US: AtomicU64 = AtomicU64::new(0);
+static COMM_MADE: AtomicU64 = AtomicU64::new(0);
+
+static SEND_FLUSH_US: AtomicU64 = AtomicU64::new(0);
+static SEND_COPY_US: AtomicU64 = AtomicU64::new(0);
+static SEND_SCAT_US: AtomicU64 = AtomicU64::new(0);
+
+static SRV_FLIPS: AtomicU64 = AtomicU64::new(0);
+static SRV_FLIP_US: AtomicU64 = AtomicU64::new(0);
+static MIP_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static THIN_LVL: AtomicU64 = AtomicU64::new(0);
+static PACK_MOVED: AtomicU64 = AtomicU64::new(0);
+static PACK_BYTES: AtomicU64 = AtomicU64::new(0);
+
 static WAIT_US: [AtomicU64; WAIT_BUCKETS] = [const { AtomicU64::new(0) }; WAIT_BUCKETS];
 static COPY_NS: AtomicU64 = AtomicU64::new(0);
 static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -99,6 +186,7 @@ static VRAM_BUDGET: AtomicU64 = AtomicU64::new(0);
 static VRAM_SHARED: AtomicU64 = AtomicU64::new(0);
 
 static DROPPED_EVENTS: AtomicU64 = AtomicU64::new(0);
+static ENV_LOGGED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 pub(crate) fn is_enabled() -> bool {
@@ -123,6 +211,7 @@ pub(crate) fn note_prep_stage_us(stage: usize, us: u64) {
 pub(crate) fn note_exec_us(us: u64) {
     if ENABLED.load(Relaxed) {
         EXEC_US.fetch_add(us, Relaxed);
+        SUBMITS.fetch_add(1, Relaxed);
     }
 }
 
@@ -130,6 +219,22 @@ pub(crate) fn note_exec_us(us: u64) {
 pub(crate) fn note_rec_us(us: u64) {
     if ENABLED.load(Relaxed) {
         REC_US.fetch_add(us, Relaxed);
+        REC_MAX_US.fetch_max(us, Relaxed);
+        REC_LISTS.fetch_add(1, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_gpu_idle_us(us: u64) {
+    if ENABLED.load(Relaxed) {
+        GPU_IDLE_US.fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_reflex_sleep_us(us: u64) {
+    if ENABLED.load(Relaxed) {
+        REFLEX_SLEEP_US.fetch_add(us, Relaxed);
     }
 }
 
@@ -148,6 +253,7 @@ pub(crate) fn note_rt_pre_us(us: u64) {
     }
 }
 
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn note_alloc_us(us: u64, heaps: u64) {
     if ENABLED.load(Relaxed) {
@@ -155,6 +261,99 @@ pub(crate) fn note_alloc_us(us: u64, heaps: u64) {
         if heaps > 0 {
             HEAPS_MADE.fetch_add(heaps, Relaxed);
         }
+    }
+}
+
+#[inline]
+pub(crate) fn note_bucket_alloc_us(bucket_idx: usize, us: u64, heaps: u64) {
+    if ENABLED.load(Relaxed) {
+        ALLOC_US.fetch_add(us, Relaxed);
+        if heaps > 0 {
+            HEAPS_MADE.fetch_add(heaps, Relaxed);
+        }
+        ALLOC_BUCKET_US[bucket_idx.min(ALLOC_BUCKETS - 1)].fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_tex_alloc_us(us: u64, heaps: u64) {
+    if ENABLED.load(Relaxed) {
+        TEX_ALLOC_US.fetch_add(us, Relaxed);
+        if heaps > 0 {
+            TEX_HEAPS_MADE.fetch_add(heaps, Relaxed);
+        }
+        ALLOC_BUCKET_US[ALLOC_BUCKET_TEX].fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_comm_alloc_us(us: u64) {
+    if ENABLED.load(Relaxed) {
+        COMM_ALLOC_US.fetch_add(us, Relaxed);
+        COMM_MADE.fetch_add(1, Relaxed);
+        ALLOC_BUCKET_US[ALLOC_BUCKET_COMM].fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_slab_alloc_us(us: u64, heaps: u64) {
+    if ENABLED.load(Relaxed) {
+        ALLOC_US.fetch_add(us, Relaxed);
+        if heaps > 0 {
+            HEAPS_MADE.fetch_add(heaps, Relaxed);
+        }
+        ALLOC_BUCKET_US[ALLOC_BUCKET_SLAB].fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_send_flush_us(us: u64) {
+    if ENABLED.load(Relaxed) {
+        SEND_FLUSH_US.fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_send_copy_us(us: u64) {
+    if ENABLED.load(Relaxed) {
+        SEND_COPY_US.fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_send_scatter_us(us: u64) {
+    if ENABLED.load(Relaxed) {
+        SEND_SCAT_US.fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_srv_flips(count: u64, us: u64) {
+    if ENABLED.load(Relaxed) {
+        SRV_FLIPS.fetch_add(count, Relaxed);
+        SRV_FLIP_US.fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_mip_deferred(remaining: u64) {
+    if ENABLED.load(Relaxed) {
+        MIP_DEFERRED.store(remaining, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_thin_level(level: u64) {
+    if ENABLED.load(Relaxed) {
+        THIN_LVL.store(level, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_packer_move(count: u64, bytes: u64) {
+    if ENABLED.load(Relaxed) {
+        PACK_MOVED.fetch_add(count, Relaxed);
+        PACK_BYTES.fetch_add(bytes, Relaxed);
     }
 }
 
@@ -224,6 +423,45 @@ pub(crate) fn note_vram(used: u64, target: u64, budget: u64, shared: u64) {
         VRAM_BUDGET.store(budget, Relaxed);
         VRAM_SHARED.store(shared, Relaxed);
     }
+}
+
+/// Emits a one-time `"env"` metadata record with GPU adapter / runtime settings once ready.
+pub(crate) fn note_runtime_env(gpu: &str, vram_budget_mb: u64, gpu_upload: bool) {
+    if !ENABLED.load(Relaxed) || ENV_LOGGED.swap(true, Relaxed) {
+        return;
+    }
+    let threads = std::thread::available_parallelism().map_or(0, |n| n.get() as u64);
+    let mut flags = String::new();
+    for key in [
+        "LARP_FRAME_RATE",
+        "LARP_CORES",
+        "LARP_TEX_COMPACT",
+        "LARP_SWAP_BUFFERS",
+        "LARP_PRIORITY_REWRITE",
+        "LARP_OPT_RECORD_PRIORITY",
+        "LARP_DESCRIPTOR_STRIPES",
+        "LARP_COPY_MEMO",
+        "LARP_DSTORAGE_WORKERS",
+    ] {
+        if let Ok(val) = std::env::var(key)
+            && !val.is_empty()
+        {
+            if !flags.is_empty() {
+                flags.push(' ');
+            }
+            flags.push_str(key);
+            flags.push('=');
+            flags.push_str(&val);
+        }
+    }
+    send_nonblocking(Event::Env(EnvRecord {
+        gpu: gpu.to_owned(),
+        vram_budget_mb,
+        cpu_threads: threads,
+        gpu_upload,
+        cap_fps: crate::frame::cap_fps(),
+        flags,
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -356,10 +594,6 @@ fn config_from_env() -> Option<Config> {
 // Fixed-bucket zero-allocation frame-time histogram
 // ---------------------------------------------------------------------------
 
-/// 128 buckets:
-/// - `0..100`: `0.0..50.0 ms` in `0.5 ms` (`500 us`) steps
-/// - `100..127`: `50.0..185.0 ms` in `5.0 ms` (`5000 us`) steps
-/// - `127`: `>= 185.0 ms`
 const HIST_BUCKETS: usize = 128;
 
 #[derive(Clone)]
@@ -441,7 +675,7 @@ impl Histogram {
 }
 
 // ---------------------------------------------------------------------------
-// Bottleneck tags & wait-reason labels
+// Bottleneck tags, wait reasons, and allocation bucket names
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,9 +692,11 @@ enum Tag {
     TitleCpu = 8,
     DrawRecord = 9,
     HeapAlloc = 10,
+    CpuSend = 11,
+    GpuBound = 12,
 }
 
-const TAG_COUNT: usize = 11;
+const TAG_COUNT: usize = 13;
 const ALL_TAGS: [Tag; TAG_COUNT] = [
     Tag::VramSpill,
     Tag::PipelineCompile,
@@ -473,6 +709,8 @@ const ALL_TAGS: [Tag; TAG_COUNT] = [
     Tag::TitleCpu,
     Tag::DrawRecord,
     Tag::HeapAlloc,
+    Tag::CpuSend,
+    Tag::GpuBound,
 ];
 
 impl Tag {
@@ -489,6 +727,8 @@ impl Tag {
             Tag::TitleCpu => "title_cpu",
             Tag::DrawRecord => "draw_record",
             Tag::HeapAlloc => "heap_alloc",
+            Tag::CpuSend => "cpu_send",
+            Tag::GpuBound => "gpu_bound",
         }
     }
 }
@@ -506,11 +746,32 @@ fn wait_reason_name(idx: usize) -> &'static str {
     }
 }
 
-fn dominant_wait_reason(waits: &[u64; WAIT_BUCKETS]) -> (&'static str, u64) {
+fn alloc_bucket_name(idx: usize) -> &'static str {
+    match idx {
+        0 => "CardGeometry",
+        1 => "CardRtPositions",
+        2 => "CardRtStructures",
+        3 => "CardRtSlabs",
+        4 => "CardRtTransient",
+        5 => "CardCopies",
+        6 => "CardCopiesSmall",
+        7 => "CardStreamScratch",
+        8 => "CardPersistent",
+        9 => "Upload",
+        10 => "ReadBack",
+        11 => "Shared",
+        ALLOC_BUCKET_TEX => "TexHeap",
+        ALLOC_BUCKET_COMM => "Committed",
+        ALLOC_BUCKET_SLAB => "OwnedSlab",
+        _ => "other",
+    }
+}
+
+fn dominant_bucket<const N: usize>(buckets: &[u64; N], name_fn: fn(usize) -> &'static str) -> (&'static str, u64) {
     let mut total = 0u64;
     let mut best_idx = 0usize;
     let mut best_us = 0u64;
-    for (i, &us) in waits.iter().enumerate() {
+    for (i, &us) in buckets.iter().enumerate() {
         total = total.saturating_add(us);
         if us > best_us {
             best_us = us;
@@ -520,8 +781,16 @@ fn dominant_wait_reason(waits: &[u64; WAIT_BUCKETS]) -> (&'static str, u64) {
     if total == 0 {
         ("none", 0)
     } else {
-        (wait_reason_name(best_idx), total)
+        (name_fn(best_idx), total)
     }
+}
+
+fn compute_gpu_busy_pct(idle_us: u64, dt_us: u64) -> u64 {
+    if dt_us == 0 {
+        return 0;
+    }
+    let busy = dt_us.saturating_sub(idle_us);
+    ((busy.saturating_mul(100)) / dt_us).min(100)
 }
 
 // ---------------------------------------------------------------------------
@@ -534,11 +803,28 @@ struct CounterSnapshot {
     prep_stage_us: [u64; PREP_STAGE_COUNT],
     exec_us: u64,
     rec_us: u64,
+    rec_max_us: u64,
+    rec_lists: u64,
+    submits: u64,
+    gpu_idle_us: u64,
+    reflex_sleep_us: u64,
     rt_us: u64,
     rt_max_us: u64,
     rt_pre_us: u64,
     alloc_us: u64,
     heaps_made: u64,
+    alloc_bucket_us: [u64; ALLOC_BUCKETS],
+    tex_alloc_us: u64,
+    tex_heaps_made: u64,
+    comm_alloc_us: u64,
+    comm_made: u64,
+    send_flush_us: u64,
+    send_copy_us: u64,
+    send_scat_us: u64,
+    srv_flips: u64,
+    srv_flip_us: u64,
+    pack_moved: u64,
+    pack_bytes: u64,
     wait_us: [u64; WAIT_BUCKETS],
     copy_ns: u64,
     copy_bytes: u64,
@@ -567,11 +853,28 @@ impl CounterSnapshot {
             prep_stage_us: std::array::from_fn(|i| PREP_STAGE_US[i].load(Relaxed)),
             exec_us: EXEC_US.load(Relaxed),
             rec_us: REC_US.load(Relaxed),
+            rec_max_us: REC_MAX_US.swap(0, Relaxed),
+            rec_lists: REC_LISTS.load(Relaxed),
+            submits: SUBMITS.load(Relaxed),
+            gpu_idle_us: GPU_IDLE_US.load(Relaxed),
+            reflex_sleep_us: REFLEX_SLEEP_US.load(Relaxed),
             rt_us: RT_US.load(Relaxed),
             rt_max_us: RT_MAX_US.swap(0, Relaxed),
             rt_pre_us: RT_PRE_US.load(Relaxed),
             alloc_us: ALLOC_US.load(Relaxed),
             heaps_made: HEAPS_MADE.load(Relaxed),
+            alloc_bucket_us: std::array::from_fn(|i| ALLOC_BUCKET_US[i].load(Relaxed)),
+            tex_alloc_us: TEX_ALLOC_US.load(Relaxed),
+            tex_heaps_made: TEX_HEAPS_MADE.load(Relaxed),
+            comm_alloc_us: COMM_ALLOC_US.load(Relaxed),
+            comm_made: COMM_MADE.load(Relaxed),
+            send_flush_us: SEND_FLUSH_US.load(Relaxed),
+            send_copy_us: SEND_COPY_US.load(Relaxed),
+            send_scat_us: SEND_SCAT_US.load(Relaxed),
+            srv_flips: SRV_FLIPS.load(Relaxed),
+            srv_flip_us: SRV_FLIP_US.load(Relaxed),
+            pack_moved: PACK_MOVED.load(Relaxed),
+            pack_bytes: PACK_BYTES.load(Relaxed),
             wait_us: std::array::from_fn(|i| WAIT_US[i].load(Relaxed)),
             copy_ns: COPY_NS.load(Relaxed),
             copy_bytes: COPY_BYTES.load(Relaxed),
@@ -593,20 +896,45 @@ impl CounterSnapshot {
         }
     }
 
-    fn delta_since(&self, prev: &Self) -> FrameDelta {
+    fn delta_since(&self, prev: &Self, dt_us: u64) -> FrameDelta {
         let wait_delta: [u64; WAIT_BUCKETS] =
             std::array::from_fn(|i| self.wait_us[i].saturating_sub(prev.wait_us[i]));
-        let (wait_why, gpu_wait_us) = dominant_wait_reason(&wait_delta);
+        let (wait_why, gpu_wait_us) = dominant_bucket(&wait_delta, wait_reason_name);
+        let alloc_delta: [u64; ALLOC_BUCKETS] =
+            std::array::from_fn(|i| self.alloc_bucket_us[i].saturating_sub(prev.alloc_bucket_us[i]));
+        let (alloc_bucket, _) = dominant_bucket(&alloc_delta, alloc_bucket_name);
+        let gpu_idle_us = self.gpu_idle_us.saturating_sub(prev.gpu_idle_us);
         FrameDelta {
             prep_us: self.prep_us.saturating_sub(prev.prep_us),
             prep_stage_us: std::array::from_fn(|i| self.prep_stage_us[i].saturating_sub(prev.prep_stage_us[i])),
             exec_us: self.exec_us.saturating_sub(prev.exec_us),
             rec_us: self.rec_us.saturating_sub(prev.rec_us),
+            rec_max_us: self.rec_max_us,
+            rec_lists: self.rec_lists.saturating_sub(prev.rec_lists),
+            submits: self.submits.saturating_sub(prev.submits),
+            gpu_idle_us,
+            gpu_busy_pct: compute_gpu_busy_pct(gpu_idle_us, dt_us),
+            reflex_sleep_us: self.reflex_sleep_us.saturating_sub(prev.reflex_sleep_us),
+            cap_fps: crate::frame::cap_fps(),
             rt_us: self.rt_us.saturating_sub(prev.rt_us),
             rt_max_us: self.rt_max_us,
             rt_pre_us: self.rt_pre_us.saturating_sub(prev.rt_pre_us),
             alloc_us: self.alloc_us.saturating_sub(prev.alloc_us),
             heaps_made: self.heaps_made.saturating_sub(prev.heaps_made),
+            alloc_bucket,
+            tex_alloc_us: self.tex_alloc_us.saturating_sub(prev.tex_alloc_us),
+            tex_heaps_made: self.tex_heaps_made.saturating_sub(prev.tex_heaps_made),
+            comm_alloc_us: self.comm_alloc_us.saturating_sub(prev.comm_alloc_us),
+            comm_made: self.comm_made.saturating_sub(prev.comm_made),
+            send_flush_us: self.send_flush_us.saturating_sub(prev.send_flush_us),
+            send_copy_us: self.send_copy_us.saturating_sub(prev.send_copy_us),
+            send_scat_us: self.send_scat_us.saturating_sub(prev.send_scat_us),
+            srv_flips: self.srv_flips.saturating_sub(prev.srv_flips),
+            srv_flip_us: self.srv_flip_us.saturating_sub(prev.srv_flip_us),
+            mip_deferred: MIP_DEFERRED.load(Relaxed),
+            thin_lvl: THIN_LVL.load(Relaxed),
+            pack_moved: self.pack_moved.saturating_sub(prev.pack_moved),
+            pack_kb: self.pack_bytes.saturating_sub(prev.pack_bytes) >> 10,
             gpu_wait_us,
             wait_why,
             copy_ns: self.copy_ns.saturating_sub(prev.copy_ns),
@@ -641,11 +969,32 @@ struct FrameDelta {
     prep_stage_us: [u64; PREP_STAGE_COUNT],
     exec_us: u64,
     rec_us: u64,
+    rec_max_us: u64,
+    rec_lists: u64,
+    submits: u64,
+    gpu_idle_us: u64,
+    gpu_busy_pct: u64,
+    reflex_sleep_us: u64,
+    cap_fps: u32,
     rt_us: u64,
     rt_max_us: u64,
     rt_pre_us: u64,
     alloc_us: u64,
     heaps_made: u64,
+    alloc_bucket: &'static str,
+    tex_alloc_us: u64,
+    tex_heaps_made: u64,
+    comm_alloc_us: u64,
+    comm_made: u64,
+    send_flush_us: u64,
+    send_copy_us: u64,
+    send_scat_us: u64,
+    srv_flips: u64,
+    srv_flip_us: u64,
+    mip_deferred: u64,
+    thin_lvl: u64,
+    pack_moved: u64,
+    pack_kb: u64,
     gpu_wait_us: u64,
     wait_why: &'static str,
     copy_ns: u64,
@@ -680,8 +1029,12 @@ fn classify_tag(d: &FrameDelta, dt_ms: f64) -> Tag {
     let rt_ms = d.rt_us as f64 / 1000.0;
     let rt_max_ms = d.rt_max_us as f64 / 1000.0;
     let rec_ms = d.rec_us as f64 / 1000.0;
-    let alloc_ms = d.alloc_us as f64 / 1000.0;
+    let rec_max_ms = d.rec_max_us as f64 / 1000.0;
+    let total_alloc_ms =
+        (d.alloc_us.saturating_add(d.tex_alloc_us).saturating_add(d.comm_alloc_us)) as f64 / 1000.0;
     let p_mip_ms = d.prep_stage_us[PREP_MIP] as f64 / 1000.0;
+    let p_send_ms = d.prep_stage_us[PREP_SEND] as f64 / 1000.0;
+    let reflex_ms = d.reflex_sleep_us as f64 / 1000.0;
 
     if d.vram_budget_mb > 0
         && d.vram_used_mb > d.vram_budget_mb
@@ -702,24 +1055,33 @@ fn classify_tag(d: &FrameDelta, dt_ms: f64) -> Tag {
     if back_ms >= 8.0 {
         return Tag::CopyBack;
     }
-    if alloc_ms >= 6.0 && alloc_ms >= p_mip_ms {
+    if total_alloc_ms >= 6.0 && total_alloc_ms >= p_mip_ms {
         return Tag::HeapAlloc;
     }
-    // Large streaming mip-upload bursts dominate frame preparation even when
-    // routine RT builds ran on the same frame.
     if (d.mip_kb >= 16_384 && (prep_ms >= 15.0 || p_mip_ms >= 8.0)) || p_mip_ms >= 10.0 {
         return Tag::MipUpload;
     }
-    // Attribute `rt_build` only on real measured RT/BVH CPU time or massive
-    // burst counts (>= 64 structures), never routine 4-10 BLAS updates.
     if rt_ms >= 8.0 || rt_max_ms >= 6.0 || d.rt_builds.saturating_add(d.rt_rehydrates) >= 64 {
         return Tag::RtBuild;
+    }
+    if p_send_ms >= 8.0 && p_send_ms >= p_mip_ms {
+        return Tag::CpuSend;
     }
     if d.mip_kb >= 4096 && (prep_ms >= 8.0 || gpu_wait_ms >= 6.0) {
         return Tag::MipUpload;
     }
     if prep_ms >= 12.0 && prep_ms >= rec_ms {
         return Tag::CpuPrep;
+    }
+    // True GPU saturation (distinct from CPU-bound recording bubbles).
+    if d.gpu_busy_pct >= 95
+        && reflex_ms < 0.5
+        && prep_ms < 10.0
+        && total_alloc_ms < 4.0
+        && rt_ms < 6.0
+        && rec_max_ms < 20.0
+    {
+        return Tag::GpuBound;
     }
     if rec_ms >= (dt_ms * 0.25).max(10.0) {
         return Tag::DrawRecord;
@@ -751,8 +1113,6 @@ impl RateLimiter {
         }
     }
 
-    /// Returns `Some(suppressed_before_this)` if this hitch should be emitted,
-    /// or `None` if capped by [`MAX_HITCHES_PER_SEC`].
     fn allow(&mut self, elapsed_secs: u64) -> Option<u64> {
         if elapsed_secs != self.sec_bucket {
             self.sec_bucket = elapsed_secs;
@@ -805,6 +1165,16 @@ struct StartRecord {
 }
 
 #[derive(Clone)]
+struct EnvRecord {
+    gpu: String,
+    vram_budget_mb: u64,
+    cpu_threads: u64,
+    gpu_upload: bool,
+    cap_fps: u32,
+    flags: String,
+}
+
+#[derive(Clone)]
 struct HitchRecord {
     t_s: f64,
     frame: u64,
@@ -814,6 +1184,51 @@ struct HitchRecord {
     tag: Tag,
     delta: FrameDelta,
     suppressed: u64,
+}
+
+#[derive(Clone, Default)]
+struct MinuteAccum {
+    world_dt_us: u64,
+    gpu_idle_us: u64,
+    reflex_sleep_us: u64,
+    draws: u64,
+    prep_us: u64,
+    p_send_us: u64,
+    p_mip_us: u64,
+    rec_us: u64,
+    rec_max_us: u64,
+    rt_us: u64,
+    alloc_us: u64,
+    heaps_made: u64,
+    tex_alloc_us: u64,
+    tex_heaps_made: u64,
+    comm_alloc_us: u64,
+    comm_made: u64,
+    srv_flips: u64,
+    pack_kb: u64,
+}
+
+impl MinuteAccum {
+    fn add_world(&mut self, dt_us: u64, d: &FrameDelta) {
+        self.world_dt_us = self.world_dt_us.saturating_add(dt_us);
+        self.gpu_idle_us = self.gpu_idle_us.saturating_add(d.gpu_idle_us);
+        self.reflex_sleep_us = self.reflex_sleep_us.saturating_add(d.reflex_sleep_us);
+        self.draws = self.draws.saturating_add(d.draws);
+        self.prep_us = self.prep_us.saturating_add(d.prep_us);
+        self.p_send_us = self.p_send_us.saturating_add(d.prep_stage_us[PREP_SEND]);
+        self.p_mip_us = self.p_mip_us.saturating_add(d.prep_stage_us[PREP_MIP]);
+        self.rec_us = self.rec_us.saturating_add(d.rec_us);
+        self.rec_max_us = self.rec_max_us.saturating_add(d.rec_max_us);
+        self.rt_us = self.rt_us.saturating_add(d.rt_us);
+        self.alloc_us = self.alloc_us.saturating_add(d.alloc_us);
+        self.heaps_made = self.heaps_made.saturating_add(d.heaps_made);
+        self.tex_alloc_us = self.tex_alloc_us.saturating_add(d.tex_alloc_us);
+        self.tex_heaps_made = self.tex_heaps_made.saturating_add(d.tex_heaps_made);
+        self.comm_alloc_us = self.comm_alloc_us.saturating_add(d.comm_alloc_us);
+        self.comm_made = self.comm_made.saturating_add(d.comm_made);
+        self.srv_flips = self.srv_flips.saturating_add(d.srv_flips);
+        self.pack_kb = self.pack_kb.saturating_add(d.pack_kb);
+    }
 }
 
 #[derive(Clone)]
@@ -828,6 +1243,25 @@ struct MinuteRecord {
     low1_fps: f64,
     max_ms: f64,
     hitches: u64,
+    gpu_busy_pct: u64,
+    reflex_ms: f64,
+    cap_fps: u32,
+    avg_draws: u64,
+    avg_prep_ms: f64,
+    avg_send_ms: f64,
+    avg_mip_ms: f64,
+    avg_rec_ms: f64,
+    avg_rec_max_ms: f64,
+    avg_rt_ms: f64,
+    heaps_made: u64,
+    alloc_ms: f64,
+    tex_heaps: u64,
+    tex_alloc_ms: f64,
+    comm_made: u64,
+    comm_alloc_ms: f64,
+    srv_flips: u64,
+    pack_mb: u64,
+    thin_lvl: u64,
     vram_mb: u64,
     shared_mb: u64,
     heaps_free_mb: u64,
@@ -845,6 +1279,14 @@ struct TopHitch {
     dt_ms: f64,
     tag: Tag,
     prep_ms: f64,
+    p_mip_ms: f64,
+    p_send_ms: f64,
+    rec_ms: f64,
+    rec_max_ms: f64,
+    rt_ms: f64,
+    alloc_ms: f64,
+    alloc_bucket: &'static str,
+    gpu_busy_pct: u64,
     gpu_wait_ms: f64,
     wait_why: &'static str,
 }
@@ -860,6 +1302,7 @@ struct SummaryRecord {
     p99_ms: f64,
     low1_fps: f64,
     max_ms: f64,
+    gpu_busy_pct: u64,
     hitches: u64,
     suppressed: u64,
     dropped: u64,
@@ -871,6 +1314,7 @@ struct SummaryRecord {
 
 enum Event {
     Start(StartRecord),
+    Env(EnvRecord),
     Hitch(HitchRecord),
     Minute(MinuteRecord),
     Summary(SummaryRecord),
@@ -919,24 +1363,41 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
     match ev {
         Event::Start(r) => writeln!(
             w,
-            "{{\"kind\":\"start\",\"commit\":\"{}\",\"hitch_ms\":{:.1},\"jump_ms\":{:.1},\"vram_budget_mb\":{}}}",
+            "{{\"kind\":\"start\",\"schema\":{},\"commit\":\"{}\",\"hitch_ms\":{:.1},\"jump_ms\":{:.1},\"vram_budget_mb\":{}}}",
+            SCHEMA_VERSION,
             json_escape(&r.commit),
             r.hitch_ms,
             r.jump_ms,
             r.vram_budget_mb,
+        ),
+        Event::Env(e) => writeln!(
+            w,
+            "{{\"kind\":\"env\",\"gpu\":\"{}\",\"vram_budget_mb\":{},\"cpu_threads\":{},\"gpu_upload\":{},\"cap_fps\":{},\"flags\":\"{}\"}}",
+            json_escape(&e.gpu),
+            e.vram_budget_mb,
+            e.cpu_threads,
+            e.gpu_upload,
+            e.cap_fps,
+            json_escape(&e.flags),
         ),
         Event::Hitch(h) => {
             let d = &h.delta;
             writeln!(
                 w,
                 "{{\"kind\":\"hitch\",\"t\":{:.1},\"f\":{},\"dt\":{:.1},\"jump\":{:.1},\"world\":{},\"tag\":\"{}\",\
+                 \"gpu_busy\":{},\"reflex_ms\":{:.1},\"cap_fps\":{},\
                  \"prep\":{:.1},\"p_ask\":{:.1},\"p_step\":{:.1},\"p_mip\":{:.1},\"p_send\":{:.1},\"p_sp\":{:.1},\"p_card\":{:.1},\
-                 \"exec_ms\":{:.1},\"rec_ms\":{:.1},\"alloc_ms\":{:.1},\"heaps_made\":{},\
+                 \"send_flush\":{:.1},\"send_copy\":{:.1},\"send_scat\":{:.1},\
+                 \"exec_ms\":{:.1},\"submits\":{},\"rec_ms\":{:.1},\"rec_max\":{:.1},\"rec_lists\":{},\
+                 \"alloc_ms\":{:.1},\"heaps_made\":{},\"alloc_bucket\":\"{}\",\
+                 \"tex_heaps\":{},\"tex_alloc_ms\":{:.1},\"comm_made\":{},\"comm_alloc_ms\":{:.1},\
                  \"gpu_wait\":{:.1},\"wait_why\":\"{}\",\"copy_ms\":{:.1},\"copy_kb\":{},\
                  \"back_ms\":{:.1},\"back_kb\":{},\"draws\":{},\"pipe_drop\":{},\"pipe_make\":{},\
                  \"rt_b\":{},\"rt_r\":{},\"rt_u\":{},\"rt_t\":{},\"rt_ms\":{:.1},\"rt_max\":{:.1},\
                  \"rt_pre\":{:.1},\"rt_pre_hit\":{},\"rt_pre_miss\":{},\
-                 \"mip_n\":{},\"mip_kb\":{},\"remaps\":{},\"remap_ms\":{:.1},\
+                 \"mip_n\":{},\"mip_kb\":{},\"mip_def\":{},\"srv_flips\":{},\"srv_ms\":{:.1},\
+                 \"thin_lvl\":{},\"pack_n\":{},\"pack_kb\":{},\
+                 \"remaps\":{},\"remap_ms\":{:.1},\
                  \"pager_ref\":{},\"vram\":{},\"vram_tgt\":{},\"vram_bgt\":{},\"shared\":{},\"sup\":{}}}",
                 h.t_s,
                 h.frame,
@@ -944,6 +1405,9 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
                 h.jump_ms,
                 h.in_world,
                 h.tag.as_str(),
+                d.gpu_busy_pct,
+                d.reflex_sleep_us as f64 / 1000.0,
+                d.cap_fps,
                 d.prep_us as f64 / 1000.0,
                 d.prep_stage_us[PREP_ASK] as f64 / 1000.0,
                 d.prep_stage_us[PREP_STEP] as f64 / 1000.0,
@@ -951,10 +1415,21 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
                 d.prep_stage_us[PREP_SEND] as f64 / 1000.0,
                 d.prep_stage_us[PREP_SPARSE] as f64 / 1000.0,
                 d.prep_stage_us[PREP_CARD] as f64 / 1000.0,
+                d.send_flush_us as f64 / 1000.0,
+                d.send_copy_us as f64 / 1000.0,
+                d.send_scat_us as f64 / 1000.0,
                 d.exec_us as f64 / 1000.0,
+                d.submits,
                 d.rec_us as f64 / 1000.0,
+                d.rec_max_us as f64 / 1000.0,
+                d.rec_lists,
                 d.alloc_us as f64 / 1000.0,
                 d.heaps_made,
+                d.alloc_bucket,
+                d.tex_heaps_made,
+                d.tex_alloc_us as f64 / 1000.0,
+                d.comm_made,
+                d.comm_alloc_us as f64 / 1000.0,
                 d.gpu_wait_us as f64 / 1000.0,
                 d.wait_why,
                 d.copy_ns as f64 / 1_000_000.0,
@@ -975,6 +1450,12 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
                 d.rt_pre_misses,
                 d.mip_uploads,
                 d.mip_kb,
+                d.mip_deferred,
+                d.srv_flips,
+                d.srv_flip_us as f64 / 1000.0,
+                d.thin_lvl,
+                d.pack_moved,
+                d.pack_kb,
                 d.remaps,
                 d.remap_wait_us as f64 / 1000.0,
                 d.pager_refused,
@@ -989,7 +1470,12 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
             w,
             "{{\"kind\":\"minute\",\"min\":{},\"frames\":{},\"world_frames\":{},\"fps\":{:.1},\
              \"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"low1_fps\":{:.1},\"max_dt\":{:.1},\
-             \"hitches\":{},\"vram\":{},\"shared\":{},\"heaps_free\":{},\"stream_free\":{},\
+             \"hitches\":{},\"gpu_busy\":{},\"reflex_ms\":{:.1},\"cap_fps\":{},\
+             \"avg_draws\":{},\"avg_prep\":{:.1},\"avg_send\":{:.1},\"avg_mip\":{:.1},\
+             \"avg_rec\":{:.1},\"avg_rec_max\":{:.1},\"avg_rt\":{:.1},\
+             \"heaps_made\":{},\"alloc_ms\":{:.1},\"tex_heaps\":{},\"tex_alloc_ms\":{:.1},\
+             \"comm_made\":{},\"comm_alloc_ms\":{:.1},\"srv_flips\":{},\"pack_mb\":{},\"thin_lvl\":{},\
+             \"vram\":{},\"shared\":{},\"heaps_free\":{},\"stream_free\":{},\
              \"pso_res\":{},\"cmd_allocs\":{},\"cmd_allocs_free\":{},\"by_tag\":{}}}",
             m.minute,
             m.frames,
@@ -1001,6 +1487,25 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
             m.low1_fps,
             m.max_ms,
             m.hitches,
+            m.gpu_busy_pct,
+            m.reflex_ms,
+            m.cap_fps,
+            m.avg_draws,
+            m.avg_prep_ms,
+            m.avg_send_ms,
+            m.avg_mip_ms,
+            m.avg_rec_ms,
+            m.avg_rec_max_ms,
+            m.avg_rt_ms,
+            m.heaps_made,
+            m.alloc_ms,
+            m.tex_heaps,
+            m.tex_alloc_ms,
+            m.comm_made,
+            m.comm_alloc_ms,
+            m.srv_flips,
+            m.pack_mb,
+            m.thin_lvl,
             m.vram_mb,
             m.shared_mb,
             m.heaps_free_mb,
@@ -1015,7 +1520,7 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
                 w,
                 "{{\"kind\":\"summary\",\"secs\":{},\"frames\":{},\"world_frames\":{},\"fps\":{:.1},\
                  \"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"low1_fps\":{:.1},\"max_dt\":{:.1},\
-                 \"hitches\":{},\"suppressed\":{},\"dropped\":{},\"peak_vram\":{},\"peak_shared\":{},\
+                 \"gpu_busy\":{},\"hitches\":{},\"suppressed\":{},\"dropped\":{},\"peak_vram\":{},\"peak_shared\":{},\
                  \"by_tag\":{},\"top_hitches\":[",
                 s.secs,
                 s.total_frames,
@@ -1026,6 +1531,7 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
                 s.p99_ms,
                 s.low1_fps,
                 s.max_ms,
+                s.gpu_busy_pct,
                 s.hitches,
                 s.suppressed,
                 s.dropped,
@@ -1039,12 +1545,20 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
                 }
                 write!(
                     w,
-                    "{{\"t\":{:.1},\"f\":{},\"dt\":{:.1},\"tag\":\"{}\",\"prep\":{:.1},\"gpu_wait\":{:.1},\"wait_why\":\"{}\"}}",
+                    "{{\"t\":{:.1},\"f\":{},\"dt\":{:.1},\"tag\":\"{}\",\"prep\":{:.1},\"p_mip\":{:.1},\"p_send\":{:.1},\"rec_ms\":{:.1},\"rec_max\":{:.1},\"rt_ms\":{:.1},\"alloc_ms\":{:.1},\"alloc_bucket\":\"{}\",\"gpu_busy\":{},\"gpu_wait\":{:.1},\"wait_why\":\"{}\"}}",
                     h.t_s,
                     h.frame,
                     h.dt_ms,
                     h.tag.as_str(),
                     h.prep_ms,
+                    h.p_mip_ms,
+                    h.p_send_ms,
+                    h.rec_ms,
+                    h.rec_max_ms,
+                    h.rt_ms,
+                    h.alloc_ms,
+                    h.alloc_bucket,
+                    h.gpu_busy_pct,
                     h.gpu_wait_ms,
                     h.wait_why,
                 )?;
@@ -1071,9 +1585,12 @@ struct Tracker {
     frame_count: u64,
     minute_all_frames: u64,
     minute_hist: Histogram,
+    minute_acc: MinuteAccum,
     minute_hitches: u64,
     minute_tags: [u64; TAG_COUNT],
     session_hist: Histogram,
+    session_world_dt_us: u64,
+    session_gpu_idle_us: u64,
     session_hitches: u64,
     session_tags: [u64; TAG_COUNT],
     peak_vram_mb: u64,
@@ -1101,9 +1618,12 @@ impl Tracker {
             frame_count: 0,
             minute_all_frames: 0,
             minute_hist: Histogram::new(),
+            minute_acc: MinuteAccum::default(),
             minute_hitches: 0,
             minute_tags: [0; TAG_COUNT],
             session_hist: Histogram::new(),
+            session_world_dt_us: 0,
+            session_gpu_idle_us: 0,
             session_hitches: 0,
             session_tags: [0; TAG_COUNT],
             peak_vram_mb: 0,
@@ -1129,7 +1649,16 @@ impl Tracker {
     fn step(&mut self, now: Instant, snap: CounterSnapshot) -> (Option<HitchRecord>, Option<MinuteRecord>) {
         self.frame_count += 1;
         self.minute_all_frames += 1;
-        let delta = snap.delta_since(&self.prev_counters);
+
+        let Some(before) = self.prev_present.replace(now) else {
+            self.prev_counters = snap;
+            return (None, None);
+        };
+        let dt_us = now.saturating_duration_since(before).as_micros().min(u128::from(u64::MAX)) as u64;
+        let jump_us = self.prev_dt_us.map_or(0i64, |p| dt_us as i64 - p as i64);
+        self.prev_dt_us = Some(dt_us);
+
+        let delta = snap.delta_since(&self.prev_counters, dt_us);
         self.prev_counters = snap;
 
         if delta.vram_used_mb > self.peak_vram_mb {
@@ -1143,16 +1672,12 @@ impl Tracker {
         let prev_world = self.prev_in_world;
         self.prev_in_world = in_world;
 
-        let Some(before) = self.prev_present.replace(now) else {
-            return (None, None);
-        };
-        let dt_us = now.saturating_duration_since(before).as_micros().min(u128::from(u64::MAX)) as u64;
-        let jump_us = self.prev_dt_us.map_or(0i64, |p| dt_us as i64 - p as i64);
-        self.prev_dt_us = Some(dt_us);
-
         if in_world {
             self.minute_hist.add(dt_us);
+            self.minute_acc.add_world(dt_us, &delta);
             self.session_hist.add(dt_us);
+            self.session_world_dt_us = self.session_world_dt_us.saturating_add(dt_us);
+            self.session_gpu_idle_us = self.session_gpu_idle_us.saturating_add(delta.gpu_idle_us);
         }
 
         let elapsed_s = now.saturating_duration_since(self.started).as_secs_f64();
@@ -1176,12 +1701,24 @@ impl Tracker {
             self.session_tags[tag as usize] += 1;
 
             if in_world {
+                let total_alloc_us = delta
+                    .alloc_us
+                    .saturating_add(delta.tex_alloc_us)
+                    .saturating_add(delta.comm_alloc_us);
                 self.record_top_hitch(TopHitch {
                     t_s: elapsed_s,
                     frame: self.frame_count,
                     dt_ms,
                     tag,
                     prep_ms: delta.prep_us as f64 / 1000.0,
+                    p_mip_ms: delta.prep_stage_us[PREP_MIP] as f64 / 1000.0,
+                    p_send_ms: delta.prep_stage_us[PREP_SEND] as f64 / 1000.0,
+                    rec_ms: delta.rec_us as f64 / 1000.0,
+                    rec_max_ms: delta.rec_max_us as f64 / 1000.0,
+                    rt_ms: delta.rt_us as f64 / 1000.0,
+                    alloc_ms: total_alloc_us as f64 / 1000.0,
+                    alloc_bucket: delta.alloc_bucket,
+                    gpu_busy_pct: delta.gpu_busy_pct,
                     gpu_wait_ms: delta.gpu_wait_us as f64 / 1000.0,
                     wait_why: delta.wait_why,
                 });
@@ -1206,9 +1743,11 @@ impl Tracker {
             self.minute_since = now;
             self.minute_index += 1;
             let hist = std::mem::replace(&mut self.minute_hist, Histogram::new());
+            let acc = std::mem::take(&mut self.minute_acc);
             let by_tag = std::mem::take(&mut self.minute_tags);
             let frames = std::mem::take(&mut self.minute_all_frames);
             let hitches = std::mem::take(&mut self.minute_hitches);
+            let wf = hist.frames.max(1) as f64;
             let mem = crate::hostmem::now();
             let (cmd_allocs, cmd_allocs_free) = crate::allocators::counts_snapshot();
             minute_out = Some(MinuteRecord {
@@ -1222,6 +1761,25 @@ impl Tracker {
                 low1_fps: hist.low1_fps(),
                 max_ms: hist.max_ms(),
                 hitches,
+                gpu_busy_pct: compute_gpu_busy_pct(acc.gpu_idle_us, acc.world_dt_us),
+                reflex_ms: if hist.frames > 0 { acc.reflex_sleep_us as f64 / 1000.0 / wf } else { 0.0 },
+                cap_fps: delta.cap_fps,
+                avg_draws: if hist.frames > 0 { acc.draws / hist.frames } else { 0 },
+                avg_prep_ms: if hist.frames > 0 { acc.prep_us as f64 / 1000.0 / wf } else { 0.0 },
+                avg_send_ms: if hist.frames > 0 { acc.p_send_us as f64 / 1000.0 / wf } else { 0.0 },
+                avg_mip_ms: if hist.frames > 0 { acc.p_mip_us as f64 / 1000.0 / wf } else { 0.0 },
+                avg_rec_ms: if hist.frames > 0 { acc.rec_us as f64 / 1000.0 / wf } else { 0.0 },
+                avg_rec_max_ms: if hist.frames > 0 { acc.rec_max_us as f64 / 1000.0 / wf } else { 0.0 },
+                avg_rt_ms: if hist.frames > 0 { acc.rt_us as f64 / 1000.0 / wf } else { 0.0 },
+                heaps_made: acc.heaps_made,
+                alloc_ms: acc.alloc_us as f64 / 1000.0,
+                tex_heaps: acc.tex_heaps_made,
+                tex_alloc_ms: acc.tex_alloc_us as f64 / 1000.0,
+                comm_made: acc.comm_made,
+                comm_alloc_ms: acc.comm_alloc_us as f64 / 1000.0,
+                srv_flips: acc.srv_flips,
+                pack_mb: acc.pack_kb >> 10,
+                thin_lvl: delta.thin_lvl,
                 vram_mb: delta.vram_used_mb,
                 shared_mb: delta.shared_mb,
                 heaps_free_mb: mem.free[crate::hostmem::Place::Card as usize] >> 20,
@@ -1248,6 +1806,7 @@ impl Tracker {
             p99_ms: hist.percentile_ms(0.99),
             low1_fps: hist.low1_fps(),
             max_ms: hist.max_ms(),
+            gpu_busy_pct: compute_gpu_busy_pct(self.session_gpu_idle_us, self.session_world_dt_us),
             hitches: self.session_hitches,
             suppressed: self.limiter.total_suppressed,
             dropped,
@@ -1267,6 +1826,26 @@ struct WriterHandle {
 static TRACKER: OnceLock<Mutex<Tracker>> = OnceLock::new();
 static WRITER: OnceLock<Mutex<Option<WriterHandle>>> = OnceLock::new();
 
+#[cfg(windows)]
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
+    // Flush the session summary before console termination (Ctrl+C / window X).
+    shutdown();
+    0
+}
+
+#[cfg(windows)]
+fn install_ctrl_handler() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    // SAFETY: `console_ctrl_handler` matches `PHANDLER_ROUTINE` and only calls idempotent `shutdown()`.
+    let _ = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) };
+}
+
 fn spawn_writer(path: PathBuf) -> std::io::Result<WriterHandle> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1278,6 +1857,7 @@ fn spawn_writer(path: PathBuf) -> std::io::Result<WriterHandle> {
     let thread = std::thread::Builder::new()
         .name("larp-perflog".into())
         .spawn(move || {
+            crate::host::background_thread();
             let mut writer = BufWriter::with_capacity(16 * 1024, file);
             while let Ok(ev) = rx.recv() {
                 if write_event(&mut writer, &ev).is_err() {
@@ -1319,6 +1899,10 @@ pub fn init(commit: &str) {
     let Some(cfg) = config_from_env() else {
         return;
     };
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = TSC_NS_PER_TICK_Q32.get_or_init(calibrate_tsc_q32);
+    }
     let handle = match spawn_writer(cfg.path.clone()) {
         Ok(h) => h,
         Err(e) => {
@@ -1335,8 +1919,12 @@ pub fn init(commit: &str) {
     let _ = WRITER.set(Mutex::new(Some(handle)));
     ENABLED.store(true, Relaxed);
 
+    #[cfg(windows)]
+    install_ctrl_handler();
+
     tracing::info!(
         path = %cfg.path.display(),
+        schema = SCHEMA_VERSION,
         hitch_ms = cfg.hitch_ms,
         jump_ms = cfg.jump_ms,
         "perflog: compact hitch & session logger active (LARP_LOG_PERF)"
@@ -1409,8 +1997,8 @@ mod tests {
             assert_eq!(parse_target(Some(OsStr::new(on))), OutputTarget::Auto, "{on:?}");
         }
         assert_eq!(
-            parse_target(Some(OsStr::new(r"E:\logs\my-perf.jsonl"))),
-            OutputTarget::Custom(PathBuf::from(r"E:\logs\my-perf.jsonl"))
+            parse_target(Some(OsStr::new(r"C:\Larp\logs\my-perf.jsonl"))),
+            OutputTarget::Custom(PathBuf::from(r"C:\Larp\logs\my-perf.jsonl"))
         );
         assert_eq!(parse_ms(None, 45.0, 10.0, 1000.0), 45.0);
         assert_eq!(parse_ms(Some(OsStr::new("60")), 45.0, 10.0, 1000.0), 60.0);
@@ -1420,23 +2008,30 @@ mod tests {
 
     #[test]
     fn unix_timestamp_formats_utc_filename_accurately() {
-        // 2026-12-11T18:30:05Z -> 1_797_013_805 seconds since epoch
         assert_eq!(unix_secs_to_ymd_hms(0), (1970, 1, 1, 0, 0, 0));
         assert_eq!(unix_secs_to_ymd_hms(1_704_067_200), (2024, 1, 1, 0, 0, 0));
-        let p = auto_log_path(Path::new(r"E:\CNF-Larp\logs"), 1_704_067_200);
-        assert_eq!(p, PathBuf::from(r"E:\CNF-Larp\logs\perf-20240101-000000.jsonl"));
+        let p = auto_log_path(Path::new(r"C:\Larp\logs"), 1_704_067_200);
+        assert_eq!(p, PathBuf::from(r"C:\Larp\logs\perf-20240101-000000.jsonl"));
+    }
+
+    #[test]
+    fn rdtsc_calibration_tracks_real_sleep() {
+        let s = rdtsc_now();
+        std::thread::sleep(Duration::from_millis(5));
+        let ns = rdtsc_delta_ns(s);
+        assert!(ns >= 2_000_000 && ns <= 200_000_000, "calibrated ns={ns}");
     }
 
     #[test]
     fn histogram_percentiles_and_one_percent_low_are_accurate() {
         let mut h = Histogram::new();
         for _ in 0..95 {
-            h.add(33_300); // 33.3 ms
+            h.add(33_300);
         }
         for _ in 0..4 {
-            h.add(42_000); // 42.0 ms
+            h.add(42_000);
         }
-        h.add(80_000); // 80.0 ms outlier (100th sample)
+        h.add(80_000);
 
         assert_eq!(h.frames, 100);
         assert!((h.avg_fps() - 29.3).abs() < 0.3, "avg_fps={}", h.avg_fps());
@@ -1451,6 +2046,7 @@ mod tests {
     fn classifier_identifies_every_bottleneck_tag() {
         let base = FrameDelta {
             wait_why: "none",
+            alloc_bucket: "none",
             vram_budget_mb: 11_053,
             vram_used_mb: 9_800,
             shared_mb: 300,
@@ -1490,7 +2086,15 @@ mod tests {
             classify_tag(&FrameDelta { alloc_us: 12_000, heaps_made: 1, ..base }, 55.0),
             Tag::HeapAlloc
         );
-        // Routine 8-build frame with 0.8 ms RT CPU time and 11 ms prep must NOT be misclassified as `rt_build`.
+        // Hidden D3D12MA / committed allocation also classifies as HeapAlloc!
+        assert_eq!(
+            classify_tag(&FrameDelta { tex_alloc_us: 9_500, tex_heaps_made: 1, ..base }, 55.0),
+            Tag::HeapAlloc
+        );
+        assert_eq!(
+            classify_tag(&FrameDelta { comm_alloc_us: 14_000, comm_made: 1, ..base }, 55.0),
+            Tag::HeapAlloc
+        );
         assert_ne!(
             classify_tag(&FrameDelta {
                 rt_builds: 8,
@@ -1502,7 +2106,6 @@ mod tests {
             }, 48.0),
             Tag::RtBuild
         );
-        // Real RT spike (42 ms measured or 340 builds) classifies as `rt_build`.
         assert_eq!(
             classify_tag(&FrameDelta {
                 rt_builds: 340,
@@ -1515,12 +2118,11 @@ mod tests {
         );
         assert_eq!(
             classify_tag(&FrameDelta {
-                rt_builds: 4,
-                rt_us: 10_500,
-                rt_max_us: 6_500,
+                prep_us: 14_000,
+                prep_stage_us: [0, 1_000, 1_000, 11_500, 0, 0],
                 ..base
-            }, 52.0),
-            Tag::RtBuild
+            }, 55.0),
+            Tag::CpuSend
         );
         assert_eq!(
             classify_tag(&FrameDelta {
@@ -1531,7 +2133,6 @@ mod tests {
             }, 55.0),
             Tag::MipUpload
         );
-        // Heavy streaming mip bursts take priority over routine concurrent RT builds.
         assert_eq!(
             classify_tag(&FrameDelta {
                 rt_builds: 12,
@@ -1548,7 +2149,18 @@ mod tests {
             Tag::CpuPrep
         );
         assert_eq!(
-            classify_tag(&FrameDelta { rec_us: 18_000, prep_us: 6_000, ..base }, 52.0),
+            classify_tag(&FrameDelta {
+                gpu_busy_pct: 98,
+                reflex_sleep_us: 0,
+                prep_us: 4_000,
+                rec_us: 30_000,
+                rec_max_us: 8_000,
+                ..base
+            }, 48.0),
+            Tag::GpuBound
+        );
+        assert_eq!(
+            classify_tag(&FrameDelta { rec_us: 18_000, rec_max_us: 15_000, gpu_busy_pct: 75, prep_us: 6_000, ..base }, 52.0),
             Tag::DrawRecord
         );
         assert_eq!(classify_tag(&base, 50.0), Tag::TitleCpu);
@@ -1563,24 +2175,19 @@ mod tests {
         assert_eq!(rl.allow(10), None);
         assert_eq!(rl.allow(10), None);
         assert_eq!(rl.allow(10), None);
-        // Next second resets burst and reports 3 suppressed from the previous second.
         assert_eq!(rl.allow(11), Some(3));
         assert_eq!(rl.total_suppressed, 3);
     }
 
     #[test]
     fn loading_screens_ignore_minor_hitches_but_catch_hard_stalls() {
-        // Warmup ignores 100 ms but catches 600 ms.
         assert!(!should_log_hitch(2.0, true, true, 100.0, 60.0, 45.0, 15.0));
         assert!(should_log_hitch(2.0, true, true, 600.0, 500.0, 45.0, 15.0));
-        // Menu/loading (not in_world) ignores 90 ms but catches 300 ms.
         assert!(!should_log_hitch(30.0, false, false, 90.0, 50.0, 45.0, 15.0));
         assert!(should_log_hitch(30.0, false, false, 300.0, 260.0, 45.0, 15.0));
-        // In-world catches absolute threshold (45 ms) and sudden jump (33 -> 49? or 25 -> 41 ms).
         assert!(!should_log_hitch(30.0, true, true, 33.4, 0.2, 45.0, 15.0));
         assert!(should_log_hitch(30.0, true, true, 46.0, 12.6, 45.0, 15.0));
         assert!(should_log_hitch(30.0, true, true, 40.0, 18.0, 45.0, 15.0));
-        // Transitioning out of menu into world does not fire jump-only trigger below hitch_ms.
         assert!(!should_log_hitch(30.0, true, false, 40.0, 25.0, 45.0, 15.0));
     }
 
@@ -1590,15 +2197,13 @@ mod tests {
     }
 
     #[test]
-    fn tracker_and_writer_roundtrip_emits_start_hitch_minute_and_summary() {
+    fn tracker_and_writer_roundtrip_emits_start_env_hitch_minute_and_summary() {
         let t0 = Instant::now();
         let mut snap = CounterSnapshot::default();
         let mut tracker = Tracker::with_initial(t0, 45.0, 15.0, snap);
 
-        // Prime first frame at t=0.
         assert!(tracker.step(t0, snap).0.is_none());
 
-        // Advance past warmup with steady 33.3 ms world frames.
         let mut t = t0;
         let mut events = Vec::new();
         events.push(Event::Start(StartRecord {
@@ -1607,10 +2212,19 @@ mod tests {
             jump_ms: 15.0,
             vram_budget_mb: 11_053,
         }));
+        events.push(Event::Env(EnvRecord {
+            gpu: "RTX 5070".into(),
+            vram_budget_mb: 11_053,
+            cpu_threads: 32,
+            gpu_upload: true,
+            cap_fps: 30,
+            flags: "LARP_SWAP_BUFFERS=3".into(),
+        }));
 
         for _ in 0..200 {
             t += Duration::from_micros(33_300);
             snap.draws += 5000;
+            snap.gpu_idle_us += 8_000;
             let (h, m) = tracker.step(t, snap);
             assert!(h.is_none());
             if let Some(min_rec) = m {
@@ -1622,11 +2236,15 @@ mod tests {
         t += Duration::from_millis(72);
         snap.draws += 8000;
         snap.prep_us += 6_000;
+        snap.rec_us += 40_000;
+        snap.rec_max_us = 14_500;
         snap.wait_us[2] += 39_500;
+        snap.alloc_bucket_us[9] += 5_000;
         let (h, _) = tracker.step(t, snap);
         let hitch = h.expect("72 ms world hitch should trigger");
         assert_eq!(hitch.tag, Tag::GpuWait);
         assert_eq!(hitch.delta.wait_why, "present_sync");
+        assert_eq!(hitch.delta.alloc_bucket, "Upload");
         events.push(Event::Hitch(hitch));
 
         // Advance past 60s mark to emit a minute checkpoint.
@@ -1637,8 +2255,7 @@ mod tests {
 
         events.push(Event::Summary(tracker.summary(t, 0)));
 
-        // Write via real temp file and verify every line is well-formed JSONL.
-        let path = std::env::temp_dir().join(format!("larp-perflog-test-{}.jsonl", std::process::id()));
+        let path = std::env::temp_dir().join(format!("larp-perflog-v3-test-{}.jsonl", std::process::id()));
         {
             let h = spawn_writer(path.clone()).expect("spawn writer");
             for ev in events {
@@ -1650,10 +2267,23 @@ mod tests {
         let body = std::fs::read_to_string(&path).expect("read jsonl");
         let _ = std::fs::remove_file(&path);
         let lines: Vec<&str> = body.lines().collect();
-        assert!(lines.len() >= 4, "expected start + hitch + minute + summary, got:\n{body}");
-        assert!(lines[0].contains("\"kind\":\"start\""));
-        assert!(lines.iter().any(|l| l.contains("\"kind\":\"hitch\"") && l.contains("\"tag\":\"gpu_wait\"") && l.contains("\"wait_why\":\"present_sync\"") && l.contains("\"p_ask\":") && l.contains("\"rt_ms\":") && l.contains("\"rec_ms\":") && l.contains("\"alloc_ms\":")));
-        assert!(lines.iter().any(|l| l.contains("\"kind\":\"minute\"") && l.contains("\"heaps_free\":") && l.contains("\"stream_free\":") && l.contains("\"pso_res\":") && l.contains("\"cmd_allocs\":")));
-        assert!(lines.last().unwrap().contains("\"kind\":\"summary\"") && lines.last().unwrap().contains("\"top_hitches\":["));
+        assert!(lines.len() >= 5, "expected start + env + hitch + minute + summary, got:\n{body}");
+        assert!(lines[0].contains("\"kind\":\"start\"") && lines[0].contains("\"schema\":3"));
+        assert!(lines[1].contains("\"kind\":\"env\"") && lines[1].contains("\"gpu\":\"RTX 5070\""));
+        assert!(lines.iter().any(|l| l.contains("\"kind\":\"hitch\"")
+            && l.contains("\"tag\":\"gpu_wait\"")
+            && l.contains("\"rec_max\":14.5")
+            && l.contains("\"alloc_bucket\":\"Upload\"")
+            && l.contains("\"gpu_busy\":")
+            && l.contains("\"send_flush\":")
+            && l.contains("\"srv_flips\":")));
+        assert!(lines.iter().any(|l| l.contains("\"kind\":\"minute\"")
+            && l.contains("\"gpu_busy\":")
+            && l.contains("\"avg_rec_max\":")
+            && l.contains("\"tex_heaps\":")
+            && l.contains("\"comm_made\":")));
+        assert!(lines.last().unwrap().contains("\"kind\":\"summary\"")
+            && lines.last().unwrap().contains("\"gpu_busy\":")
+            && lines.last().unwrap().contains("\"alloc_bucket\":\"Upload\""));
     }
 }

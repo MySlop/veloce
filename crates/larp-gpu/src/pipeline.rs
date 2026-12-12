@@ -1133,10 +1133,16 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
-/// Whether the title is kept at its menu while its pipelines are made
-/// (`make::holding_input`).
+fn gate_menu_input(startup: bool, phase_wait_installed: bool) -> bool {
+    startup && !phase_wait_installed
+}
+
+/// Whether the title is kept at its menu while its pipelines are made.
+/// When the `frame_render_phases_create` loading barrier is installed, menu
+/// input stays responsive while startup burst compilation continues in the
+/// background until the queue drains (skuza-oss/vodka `b4193766`).
 pub fn holding_input() -> bool {
-    make::holding_input()
+    gate_menu_input(make::startup_active(), make::phases_hooked())
 }
 
 /// When the title got its input, the hold above over
@@ -1664,5 +1670,14 @@ mod stream_tests {
         assert!(!mark(), "first bind reports not previously bound");
         assert!(mark(), "subsequent binds hit read-only fast path");
         assert!(mark(), "stays true without mutating cacheline");
+    }
+
+    #[test]
+    fn only_a_working_render_phase_barrier_allows_input_during_startup() {
+        assert!(super::gate_menu_input(true, false));
+        assert!(!super::gate_menu_input(true, true));
+        for installed in [false, true] {
+            assert!(!super::gate_menu_input(false, installed));
+        }
     }
 }

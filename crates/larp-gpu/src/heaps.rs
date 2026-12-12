@@ -69,6 +69,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// - `Small` (< 10 GiB budget, <= 8 GB VRAM): 4-16 MiB heaps so permanent and
 ///   long-lived allocations cannot pin or Swiss-cheese streaming geometry heaps.
 const HEAP: u64 = 128 << 20;
+const HEAP_UPLOAD: u64 = 64 << 20;
 const HEAP_MID: u64 = 32 << 20;
 const HEAP_SMALL_CHUNKED: u64 = 8 << 20;
 const HEAP_SMALL_TRANSIENT: u64 = 16 << 20;
@@ -77,6 +78,11 @@ const HEAP_LARGE_PERSISTENT: u64 = 16 << 20;
 const HEAP_SMALL_COPIES: u64 = 8 << 20;
 const COPIES_SMALL_MOST: u64 = 256 << 10;
 const MOST: u64 = 32 << 20;
+/// Grace period before an excess empty heap is released by [`sweep_idle`].
+const IDLE_GRACE: Duration = Duration::from_secs(15);
+/// Hard ceiling on excess empty heaps retained above `spare_limit` inside
+/// [`put_back`] so memory cannot grow unbounded between [`sweep_idle`] passes.
+const EXCESS_HARD_CAP: usize = 4;
 
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
 /// where it is larger than [`MOST`] (the caller commits it).
@@ -165,10 +171,11 @@ impl Bucket {
                 VramTier::Small => HEAP_SMALL_PERSISTENT,
                 VramTier::Mid | VramTier::Large => HEAP_LARGE_PERSISTENT,
             },
-            // Placed buffers in Upload/ReadBack/Shared are capped at `MOST`
-            // (32 MiB), so 32 MiB heaps avoid 128 MiB synchronous CreateHeap
-            // and shared-memory churn spikes on the submit thread.
-            Bucket::Upload | Bucket::ReadBack | Bucket::Shared => MOST,
+            // Placed upload buffers use 64 MiB system-RAM heaps (zero VRAM cost)
+            // so 16 MiB staging arenas pack 4-per-heap with half the `CreateHeap`
+            // frequency; ReadBack and Shared stay at 32 MiB (`MOST`).
+            Bucket::Upload => HEAP_UPLOAD,
+            Bucket::ReadBack | Bucket::Shared => MOST,
         }
     }
 
@@ -208,29 +215,33 @@ impl Bucket {
     }
 
     /// Number of empty spare heaps kept to absorb frame-boundary churn.
-    /// System-RAM upload/readback buckets keep 2-4 spares (zero VRAM cost) to
+    /// System-RAM upload/readback buckets keep 2-6 spares (zero VRAM cost) to
     /// prevent `CreateHeap`/`DestroyHeap` spikes during streaming bursts.
-    /// `CardRtSlabs` keeps 1 spare on `Mid`/`Large` (>= 10 GiB) cards to stop
-    /// synchronous 32 MiB `CreateHeap` spikes across zone transitions while
-    /// releasing immediately on `Small` cards.
+    /// On `Mid`/`Large` (>= 10 GiB) cards, RT buckets keep warm spares
+    /// (`CardRtPositions`/`CardRtStructures`/`CardRtSlabs`: 1, `CardRtTransient`: 2)
+    /// to eliminate synchronous `CreateHeap` hitches across zone transitions
+    /// while keeping `Small` cards unchanged (`0`/`1`).
     const fn spare_limit_for(self, tier: crate::cardmem::VramTier) -> usize {
         use crate::cardmem::VramTier;
         match self {
-            Bucket::Upload => 4,
+            Bucket::Upload => 6,
             Bucket::ReadBack => 2,
             Bucket::CardGeometry
-            | Bucket::CardRtTransient
             | Bucket::CardCopies
             | Bucket::CardCopiesSmall
             | Bucket::CardStreamScratch
             | Bucket::Shared => 1,
-            Bucket::CardRtSlabs => match tier {
+            Bucket::CardRtTransient => match tier {
+                VramTier::Small => 1,
+                VramTier::Mid | VramTier::Large => 2,
+            },
+            Bucket::CardRtSlabs
+            | Bucket::CardRtPositions
+            | Bucket::CardRtStructures => match tier {
                 VramTier::Small => 0,
                 VramTier::Mid | VramTier::Large => 1,
             },
-            Bucket::CardRtPositions
-            | Bucket::CardRtStructures
-            | Bucket::CardPersistent => 0,
+            Bucket::CardPersistent => 0,
         }
     }
 
@@ -312,6 +323,8 @@ struct Heap<T = ID3D12Heap> {
     /// Total heap size in bytes.
     size: u64,
     free: Free,
+    /// When this heap became completely empty, for [`sweep_idle`] hysteresis.
+    empty_since: Option<Instant>,
 }
 
 impl<T> Heap<T> {
@@ -398,6 +411,16 @@ enum CreationNotice {
 }
 
 impl HeapCreation {
+    /// Whether acquiring the bucket's grow lock could yield a heap (either by
+    /// growing now or by waiting on an in-flight retry to install one).
+    fn may_grow(&self, now: impl FnOnce() -> Instant) -> bool {
+        match *self {
+            Self::Ready(_) | Self::Retrying(_) => true,
+            Self::Cooling(_, until) => now() >= until,
+            Self::Refused => false,
+        }
+    }
+
     /// Open one retry after the cooldown. The caller holds the pool lock.
     fn begin(&mut self, now: impl FnOnce() -> Instant) -> Option<u64> {
         match *self {
@@ -449,8 +472,8 @@ struct Pool<T = ID3D12Heap> {
     heaps: Vec<Option<Heap<T>>>,
     creation: HeapCreation,
 }
-// SAFETY: D3D12 heaps are free-threaded.
-unsafe impl Send for Pool {}
+// SAFETY: D3D12 heaps are free-threaded; generic test heaps require `T: Send`.
+unsafe impl<T: Send> Send for Pool<T> {}
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum HeapRequest<T> {
@@ -459,8 +482,9 @@ enum HeapRequest<T> {
 }
 
 impl<T: Clone> Pool<T> {
-    /// Take an existing fit before consulting the growth cooldown.
-    fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+    /// Takes a piece of `len` bytes from an existing heap (fullest non-empty
+    /// heap first, then most recently emptied spare so older idle spares age out).
+    fn take_existing(&mut self, len: u64) -> Option<(T, usize, u64)> {
         let fullest = self
             .heaps
             .iter()
@@ -468,21 +492,123 @@ impl<T: Clone> Pool<T> {
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
                 let (at, n) = h.free.fit(len)?;
-                Some((h.free.bytes, i, at, n))
+                Some((h.empty(), h.free.bytes, std::cmp::Reverse(h.empty_since), i, at, n))
             })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+            .min_by_key(|&(empty, free, rev_since, ..)| (empty, free, rev_since));
+        if let Some((_, _, _, i, at, n)) = fullest
             && let Some(h) = self.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
-            return Some(HeapRequest::Existing(h.heap.clone(), i, at));
+            h.empty_since = None;
+            return Some((h.heap.clone(), i, at));
+        }
+        None
+    }
+
+    /// Take an existing fit before consulting the growth cooldown.
+    fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+        if let Some((heap, i, at)) = self.take_existing(len) {
+            return Some(HeapRequest::Existing(heap, i, at));
         }
         self.creation.begin(now).map(HeapRequest::Grow)
+    }
+
+    /// Installs a newly created heap with its first `len` bytes taken,
+    /// returning `(heap_number, recovered_from_retry)`.
+    fn install(&mut self, heap: T, heap_bytes: u64, len: u64, attempt: u64) -> (usize, bool) {
+        let made = Heap {
+            heap,
+            size: heap_bytes,
+            free: Free::first_taken(heap_bytes, len),
+            empty_since: None,
+        };
+        let number = match self.heaps.iter().position(Option::is_none) {
+            Some(i) => {
+                self.heaps[i] = Some(made);
+                i
+            }
+            None => {
+                self.heaps.push(Some(made));
+                self.heaps.len() - 1
+            }
+        };
+        let recovered = self.creation.succeeded(attempt);
+        (number, recovered)
+    }
+
+    /// Returns a piece to `heap`. Emptied heaps record `empty_since` for
+    /// [`sweep_idle`] hysteresis rather than destroying synchronously, except
+    /// when empty heaps exceed `spare_limit + EXCESS_HARD_CAP` (runaway guard).
+    fn give_back_at(
+        &mut self,
+        heap: usize,
+        at: u64,
+        len: u64,
+        spare_limit: usize,
+        now: impl FnOnce() -> Instant,
+    ) -> Option<Heap<T>> {
+        let Some(Some(h)) = self.heaps.get_mut(heap) else {
+            return None;
+        };
+        h.free.give_back(at, len);
+        if !h.empty() {
+            return None;
+        }
+        h.empty_since = Some(now());
+        let empty_count = self
+            .heaps
+            .iter()
+            .filter(|slot| slot.as_ref().is_some_and(Heap::empty))
+            .count();
+        if empty_count > spare_limit.saturating_add(EXCESS_HARD_CAP) {
+            self.heaps[heap].take()
+        } else {
+            None
+        }
+    }
+
+    /// Releases excess empty heaps past `spare_limit` once idle for at least
+    /// [`IDLE_GRACE`], or immediately when `over_target` is true (oldest idle
+    /// heaps released first so the freshest spares survive).
+    fn sweep_idle_at(&mut self, spare_limit: usize, over_target: bool, now: Instant) -> Vec<Heap<T>> {
+        let empty_count = self
+            .heaps
+            .iter()
+            .filter(|slot| slot.as_ref().is_some_and(Heap::empty))
+            .count();
+        if empty_count <= spare_limit {
+            return Vec::new();
+        }
+        let mut empties: Vec<(usize, Instant)> = self
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let h = slot.as_ref()?;
+                h.empty().then(|| (i, h.empty_since.unwrap_or(now)))
+            })
+            .collect();
+        empties.sort_unstable_by_key(|&(_, since)| since);
+        let excess = empties.len().saturating_sub(spare_limit);
+        let mut released = Vec::new();
+        for (i, since) in empties.into_iter().take(excess) {
+            if (over_target || now.saturating_duration_since(since) >= IDLE_GRACE)
+                && let Some(h) = self.heaps[i].take()
+            {
+                released.push(h);
+            }
+        }
+        released
     }
 }
 
 static POOLS: [Mutex<Pool>; BUCKETS] =
     [const { Mutex::new(Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) }) }; BUCKETS];
+
+/// Per-bucket single-flight growth locks around `CreateHeap`.
+/// Strict lock order: `GROW_LOCKS[b]` is ALWAYS acquired outside `POOLS[b]`,
+/// and [`put_back`] / [`sweep_idle`] NEVER acquire `GROW_LOCKS`.
+static GROW_LOCKS: [Mutex<()>; BUCKETS] = [const { Mutex::new(()) }; BUCKETS];
 
 #[cfg(test)]
 pub(crate) static CARD_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -491,8 +617,71 @@ pub(crate) static CARD_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+thread_local! {
+    /// Per-thread count of buffers successfully placed in our buffer heaps,
+    /// used by `staging::Want::make` to distinguish placed upload buffers
+    /// from synchronous `CreateCommittedResource` fallbacks for perflog v3.
+    static PLACED_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns the calling thread's cumulative placed-buffer count.
+#[inline]
+pub(crate) fn placed_on_thread() -> u64 {
+    PLACED_THIS_THREAD.with(std::cell::Cell::get)
+}
+
 fn pool(bucket: Bucket) -> std::sync::MutexGuard<'static, Pool> {
     POOLS[bucket as usize].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Single-flight allocation core shared by [`take`] and unit tests.
+/// Fast path checks `pool_lock` without touching `grow_lock`. When growth is
+/// needed, acquires `grow_lock` outside `pool_lock`, re-checks `pool.request`
+/// so concurrent waiters immediately take slices from the leader's new heap
+/// with zero redundant creations, and runs `create` with `pool_lock` released.
+fn take_from_pool<T: Clone>(
+    pool_lock: &Mutex<Pool<T>>,
+    grow_lock: &Mutex<()>,
+    len: u64,
+    heap_size: impl FnOnce() -> u64,
+    now: impl Fn() -> Instant,
+    create: impl FnOnce(u64) -> Result<T, Option<HRESULT>>,
+) -> Result<(T, usize, u64, Option<u64>, bool), (Option<CreationNotice>, Option<HRESULT>)> {
+    {
+        let mut p = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((heap, number, at)) = p.take_existing(len) {
+            return Ok((heap, number, at, None, false));
+        }
+        if !p.creation.may_grow(&now) {
+            return Err((None, None));
+        }
+    }
+    let _grow = grow_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let attempt = {
+        let mut p = pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        match p.request(len, &now) {
+            Some(HeapRequest::Existing(heap, number, at)) => return Ok((heap, number, at, None, false)),
+            Some(HeapRequest::Grow(attempt)) => attempt,
+            None => return Err((None, None)),
+        }
+    };
+    let heap_bytes = heap_size();
+    let heap = match create(heap_bytes) {
+        Ok(heap) => heap,
+        Err(error) => {
+            let notice = pool_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .creation
+                .failed(attempt, error, &now);
+            return Err((notice, error));
+        }
+    };
+    let (number, recovered) = pool_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .install(heap.clone(), heap_bytes, len, attempt);
+    Ok((heap, number, 0, Some(heap_bytes), recovered))
 }
 
 /// A piece of `len` bytes of a heap of `bucket`: the heap, its number and the
@@ -500,84 +689,81 @@ fn pool(bucket: Bucket) -> std::sync::MutexGuard<'static, Pool> {
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
 /// has room.
 ///
-/// Each bucket has its own lock, and the heap is made with no lock held, so
-/// that a creation never holds up the buffers the host gives back
-/// ([`put_back`]) or another take that finds room. The made heap is then
-/// installed under the lock, in a free number looked for again (one may have
-/// been released meanwhile), with its first piece cut from it.
+/// Each bucket has its own pool lock and a per-bucket single-flight grow lock
+/// (`GROW_LOCKS`, always acquired outside `POOLS`). `CreateHeap` runs with the
+/// pool lock released so [`put_back`] and fast-path takes never stall behind
+/// driver allocation, while concurrent growers serialize on `GROW_LOCKS` and
+/// re-check the pool first so waiters immediately slice the leader's new heap.
 /// Out of memory pauses growth of that bucket and admits one retry at a time.
 #[track_caller]
 fn take(device: &ID3D12Device, bucket: Bucket, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    let attempt = match pool(bucket).request(len, Instant::now)? {
-        HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
-        HeapRequest::Grow(attempt) => attempt,
-    };
-    let heap_bytes = bucket.heap_size();
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: heap_bytes,
-        Properties: bucket.properties(),
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    };
-    let mut heap: Option<ID3D12Heap> = None;
-    let alloc_t0 = crate::perflog::is_enabled().then(Instant::now);
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    if let Some(t0) = alloc_t0 {
-        crate::perflog::note_alloc_us(t0.elapsed().as_micros() as u64, u64::from(made.is_ok()));
-    }
-    let Some(heap) = made.as_ref().ok().and(heap) else {
-        let error = made.err().map(|err| err.code());
-        let notice = pool(bucket).creation.failed(attempt, error, Instant::now);
-        match notice {
-            Some(CreationNotice::OutOfMemory) => tracing::warn!(
-                bucket = bucket as usize,
-                cooldown = ?HEAP_RETRY_DELAY,
-                "out of memory creating a heap for placed buffers; pausing heap creation of this bucket"
-            ),
-            Some(CreationNotice::Refused) => tracing::warn!(
-                bucket = bucket as usize,
-                ?error,
-                "no heap for placed buffers; disabling heap creation of this bucket"
-            ),
-            None => (),
-        }
-        return None;
-    };
-    crate::made::at("heap of placed buffers", heap_bytes);
-    crate::hostmem::heap_of_pieces(bucket.place(), heap_bytes);
-    crate::residency::set_heap(
-        device,
-        &heap,
-        if bucket.place() == crate::hostmem::Place::Card {
-            crate::residency::Priority::Critical
-        } else {
-            crate::residency::Priority::Low
+    match take_from_pool(
+        &POOLS[bucket as usize],
+        &GROW_LOCKS[bucket as usize],
+        len,
+        || bucket.heap_size(),
+        Instant::now,
+        |heap_bytes| {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: heap_bytes,
+                Properties: bucket.properties(),
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            let alloc_t0 = crate::perflog::is_enabled().then(Instant::now);
+            // SAFETY: plain creation.
+            let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+            if let Some(t0) = alloc_t0 {
+                crate::perflog::note_bucket_alloc_us(
+                    bucket as usize,
+                    t0.elapsed().as_micros() as u64,
+                    u64::from(made.is_ok()),
+                );
+            }
+            let Some(heap) = made.as_ref().ok().and(heap) else {
+                return Err(made.err().map(|err| err.code()));
+            };
+            crate::hostmem::heap_of_pieces(bucket.place(), heap_bytes);
+            crate::residency::set_heap(
+                device,
+                &heap,
+                if bucket.place() == crate::hostmem::Place::Card {
+                    crate::residency::Priority::Critical
+                } else {
+                    crate::residency::Priority::Low
+                },
+            );
+            crate::host::name(&heap, || "a heap of placed buffers".into());
+            Ok(heap)
         },
-    );
-    crate::host::name(&heap, || "a heap of placed buffers".into());
-    let made = Heap {
-        heap: heap.clone(),
-        size: heap_bytes,
-        free: Free::first_taken(heap_bytes, len),
-    };
-    let mut pool = pool(bucket);
-    let number = match pool.heaps.iter().position(Option::is_none) {
-        Some(i) => {
-            pool.heaps[i] = Some(made);
-            i
+    ) {
+        Ok((heap, number, at, created_bytes, recovered)) => {
+            if let Some(bytes) = created_bytes {
+                crate::made::at("heap of placed buffers", bytes);
+            }
+            if recovered {
+                tracing::info!(bucket = bucket as usize, "heap creation for placed buffers resumed");
+            }
+            Some((heap, number, at))
         }
-        None => {
-            pool.heaps.push(Some(made));
-            pool.heaps.len() - 1
+        Err((notice, error)) => {
+            match notice {
+                Some(CreationNotice::OutOfMemory) => tracing::warn!(
+                    bucket = bucket as usize,
+                    cooldown = ?HEAP_RETRY_DELAY,
+                    "out of memory creating a heap for placed buffers; pausing heap creation of this bucket"
+                ),
+                Some(CreationNotice::Refused) => tracing::warn!(
+                    bucket = bucket as usize,
+                    ?error,
+                    "no heap for placed buffers; disabling heap creation of this bucket"
+                ),
+                None => (),
+            }
+            None
         }
-    };
-    let recovered = pool.creation.succeeded(attempt);
-    drop(pool);
-    if recovered {
-        tracing::info!(bucket = bucket as usize, "heap creation for placed buffers resumed");
     }
-    Some((heap, number, 0))
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -586,36 +772,54 @@ fn give(bucket: Bucket, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
-/// A piece free again: joined with the free pieces beside it. A heap it
-/// leaves empty is released unless it is its bucket's spare (module comment,
-/// "Heaps go back").
+/// A piece free again: joined with the free pieces beside it. A heap it leaves
+/// empty records `empty_since` for [`sweep_idle`] hysteresis rather than
+/// destroying synchronously on the hot path, while enforcing a hard runaway
+/// ceiling (`spare_limit + EXCESS_HARD_CAP`). Never acquires `GROW_LOCKS`.
 fn put_back(bucket: Bucket, heap: usize, at: u64, len: u64) {
-    let released = {
-        let mut pool = pool(bucket);
-        let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.free.give_back(at, len);
-        let empty = pool.heaps[heap].as_ref().is_some_and(Heap::empty);
-        let spare_limit = bucket.spare_limit();
-        let should_release = empty
-            && (spare_limit == 0
-                || pool
-                    .heaps
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
-                    .count()
-                    >= spare_limit);
-        if should_release {
-            pool.heaps[heap].take()
-        } else {
-            None
-        }
-    };
+    let released = pool(bucket).give_back_at(heap, at, len, bucket.spare_limit(), Instant::now);
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         crate::hostmem::heap_of_pieces_gone(bucket.place(), h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
+    }
+}
+
+/// Releases excess empty heaps past each bucket's `spare_limit` once idle for
+/// at least [`IDLE_GRACE`] (15 s), or immediately when `over_target` is true.
+/// Safe to call periodically from the submit/idle maintenance pass; never
+/// acquires `GROW_LOCKS` and drops released D3D12 heaps outside `POOLS`.
+#[allow(dead_code)]
+pub(crate) fn sweep_idle(over_target: bool) {
+    const ALL_BUCKETS: [Bucket; BUCKETS] = [
+        Bucket::CardGeometry,
+        Bucket::CardRtPositions,
+        Bucket::CardRtStructures,
+        Bucket::CardRtSlabs,
+        Bucket::CardRtTransient,
+        Bucket::CardCopies,
+        Bucket::CardCopiesSmall,
+        Bucket::CardStreamScratch,
+        Bucket::CardPersistent,
+        Bucket::Upload,
+        Bucket::ReadBack,
+        Bucket::Shared,
+    ];
+    let now = Instant::now();
+    for bucket in ALL_BUCKETS {
+        let released = match POOLS[bucket as usize].try_lock() {
+            Ok(mut p) => p.sweep_idle_at(bucket.spare_limit(), over_target, now),
+            Err(_) => continue,
+        };
+        if !released.is_empty() {
+            let place = bucket.place();
+            COUNT[3].fetch_add(released.len() as u64, Ordering::Relaxed);
+            for h in released {
+                crate::hostmem::heap_of_pieces_gone(place, h.size);
+                drop(h);
+            }
+        }
     }
 }
 
@@ -779,6 +983,7 @@ fn buffer_in_bucket(
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, bucket.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
+    PLACED_THIS_THREAD.with(|c| c.set(c.get().wrapping_add(1)));
     Some(buffer)
 }
 
@@ -926,7 +1131,12 @@ mod tests {
     fn a_freed_range_bypasses_growth_during_cooldown_and_retry() {
         let start = Instant::now();
         let mut pool = Pool {
-            heaps: vec![Some(Heap { heap: 17u8, size: HEAP, free: Free::first_taken(HEAP, HEAP) })],
+            heaps: vec![Some(Heap {
+                heap: 17u8,
+                size: HEAP,
+                free: Free::first_taken(HEAP, HEAP),
+                empty_since: None,
+            })],
             creation: HeapCreation::Ready(0),
         };
         let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
@@ -1148,7 +1358,12 @@ mod tests {
         assert_eq!(Bucket::CardStreamScratch.heap_size_for(VramTier::Mid), HEAP_LARGE_PERSISTENT);
         assert_eq!(Bucket::CardRtTransient.heap_size_for(VramTier::Small), HEAP_SMALL_TRANSIENT);
         assert_eq!(Bucket::CardPersistent.heap_size_for(VramTier::Mid), HEAP_LARGE_PERSISTENT);
-        assert_eq!(Bucket::Upload.spare_limit_for(VramTier::Mid), 4);
+        assert_eq!(Bucket::Upload.heap_size_for(VramTier::Small), HEAP_UPLOAD);
+        assert_eq!(Bucket::Upload.heap_size_for(VramTier::Mid), HEAP_UPLOAD);
+        assert_eq!(Bucket::Upload.heap_size_for(VramTier::Large), HEAP_UPLOAD);
+        assert_eq!(Bucket::ReadBack.heap_size_for(VramTier::Mid), MOST);
+        assert_eq!(Bucket::Shared.heap_size_for(VramTier::Mid), MOST);
+        assert_eq!(Bucket::Upload.spare_limit_for(VramTier::Mid), 6);
         assert_eq!(Bucket::ReadBack.spare_limit_for(VramTier::Mid), 2);
         assert_eq!(Bucket::CardCopies.spare_limit_for(VramTier::Mid), 1);
         assert_eq!(Bucket::CardCopiesSmall.spare_limit_for(VramTier::Mid), 1);
@@ -1156,7 +1371,16 @@ mod tests {
         assert_eq!(Bucket::CardRtSlabs.spare_limit_for(VramTier::Small), 0);
         assert_eq!(Bucket::CardRtSlabs.spare_limit_for(VramTier::Mid), 1);
         assert_eq!(Bucket::CardRtSlabs.spare_limit_for(VramTier::Large), 1);
-        assert_eq!(Bucket::CardRtStructures.spare_limit_for(VramTier::Mid), 0);
+        assert_eq!(Bucket::CardRtPositions.spare_limit_for(VramTier::Small), 0);
+        assert_eq!(Bucket::CardRtPositions.spare_limit_for(VramTier::Mid), 1);
+        assert_eq!(Bucket::CardRtPositions.spare_limit_for(VramTier::Large), 1);
+        assert_eq!(Bucket::CardRtStructures.spare_limit_for(VramTier::Small), 0);
+        assert_eq!(Bucket::CardRtStructures.spare_limit_for(VramTier::Mid), 1);
+        assert_eq!(Bucket::CardRtStructures.spare_limit_for(VramTier::Large), 1);
+        assert_eq!(Bucket::CardRtTransient.spare_limit_for(VramTier::Small), 1);
+        assert_eq!(Bucket::CardRtTransient.spare_limit_for(VramTier::Mid), 2);
+        assert_eq!(Bucket::CardRtTransient.spare_limit_for(VramTier::Large), 2);
+        assert_eq!(Bucket::CardPersistent.spare_limit_for(VramTier::Mid), 0);
         // 256 KiB position chunks and 512 KiB..1 MiB BLAS slabs route to their dedicated RT buckets.
         assert_eq!(
             Bucket::for_tiles(Kind::Card, crate::hostmem::Pool::RayTracing, 256 << 10),
@@ -1184,5 +1408,124 @@ mod tests {
             ),
             Bucket::CardPersistent,
         );
+    }
+
+    #[test]
+    fn spare_limit_for_scales_rt_and_upload_buckets_by_vram_tier() {
+        use crate::cardmem::VramTier;
+        for tier in [VramTier::Small, VramTier::Mid, VramTier::Large] {
+            assert_eq!(Bucket::Upload.heap_size_for(tier), 64 << 20);
+            assert_eq!(Bucket::Upload.spare_limit_for(tier), 6);
+            assert_eq!(Bucket::CardPersistent.spare_limit_for(tier), 0);
+        }
+        assert_eq!(Bucket::CardRtPositions.spare_limit_for(VramTier::Small), 0);
+        assert_eq!(Bucket::CardRtStructures.spare_limit_for(VramTier::Small), 0);
+        assert_eq!(Bucket::CardRtTransient.spare_limit_for(VramTier::Small), 1);
+        for tier in [VramTier::Mid, VramTier::Large] {
+            assert_eq!(Bucket::CardRtPositions.spare_limit_for(tier), 1);
+            assert_eq!(Bucket::CardRtStructures.spare_limit_for(tier), 1);
+            assert_eq!(Bucket::CardRtTransient.spare_limit_for(tier), 2);
+        }
+    }
+
+    #[test]
+    fn idle_hysteresis_defers_release_until_grace_or_over_target_and_caps_excess() {
+        let t0 = Instant::now();
+        let spare_limit = 1;
+        let mut pool: Pool<u32> = Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) };
+        // Install 6 heaps with one piece taken each.
+        for id in 0..6u32 {
+            let (idx, _) = pool.install(id, HEAP_MID, STEP, 0);
+            assert_eq!(idx, id as usize);
+        }
+        // Return pieces for heaps 0..5 (5 empty heaps == spare_limit + EXCESS_HARD_CAP):
+        // none should be destroyed synchronously inside `give_back_at`.
+        for i in 0..5usize {
+            let t = t0 + Duration::from_secs(i as u64);
+            assert!(pool.give_back_at(i, 0, STEP, spare_limit, || t).is_none());
+            assert_eq!(pool.heaps[i].as_ref().unwrap().empty_since, Some(t));
+        }
+        // Returning the 6th pushes empty count past `spare_limit + EXCESS_HARD_CAP` -> runaway cap triggers.
+        let t5 = t0 + Duration::from_secs(5);
+        let runaway = pool.give_back_at(5, 0, STEP, spare_limit, || t5).expect("hard cap releases excess");
+        assert_eq!(runaway.heap, 5);
+        assert!(pool.heaps[5].is_none());
+
+        // Before `IDLE_GRACE` expires for the oldest heap (t0), normal sweep releases nothing.
+        assert!(pool.sweep_idle_at(spare_limit, false, t0 + IDLE_GRACE - Duration::from_millis(1)).is_empty());
+
+        // At `t0 + IDLE_GRACE + 1s`, heaps 0 (age 16s) and 1 (age 15s) expire; heaps 2..5 stay.
+        let released = pool.sweep_idle_at(spare_limit, false, t0 + IDLE_GRACE + Duration::from_secs(1));
+        let ids: Vec<u32> = released.iter().map(|h| h.heap).collect();
+        assert_eq!(ids, vec![0, 1]);
+
+        // Taking a piece reuses the freshest empty spare (heap 4) and clears its `empty_since`.
+        let (reused, idx, at) = pool.take_existing(STEP).expect("reuses spare");
+        assert_eq!((reused, idx, at), (4, 4, 0));
+        assert_eq!(pool.heaps[4].as_ref().unwrap().empty_since, None);
+
+        // Over target releases excess empty heaps immediately down to `spare_limit` (oldest first: heap 2).
+        let released = pool.sweep_idle_at(spare_limit, true, t0 + Duration::from_secs(6));
+        assert_eq!(released.iter().map(|h| h.heap).collect::<Vec<_>>(), vec![2]);
+        assert!(pool.heaps[3].as_ref().unwrap().empty());
+        assert_eq!(pool.heaps.iter().flatten().filter(|h| h.empty()).count(), spare_limit);
+    }
+
+    #[test]
+    fn single_flight_grow_deduplicates_concurrent_heap_creations() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::AtomicUsize;
+
+        const THREADS: usize = 8;
+        let pool_lock = Arc::new(Mutex::new(Pool::<u64> {
+            heaps: Vec::new(),
+            creation: HeapCreation::Ready(0),
+        }));
+        let grow_lock = Arc::new(Mutex::new(()));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let creates = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let p = Arc::clone(&pool_lock);
+            let g = Arc::clone(&grow_lock);
+            let b = Arc::clone(&barrier);
+            let c = Arc::clone(&creates);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                take_from_pool(
+                    &p,
+                    &g,
+                    STEP,
+                    || HEAP_MID,
+                    Instant::now,
+                    |_| {
+                        let id = c.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+                        std::thread::sleep(Duration::from_millis(15));
+                        Ok(id)
+                    },
+                )
+                .expect("allocation must succeed")
+            }));
+        }
+
+        let mut results: Vec<(u64, usize, u64, Option<u64>)> = handles
+            .into_iter()
+            .map(|h| {
+                let (heap, num, at, created, _) = h.join().unwrap();
+                (heap, num, at, created)
+            })
+            .collect();
+
+        assert_eq!(creates.load(Ordering::SeqCst), 1, "single-flight must perform exactly 1 CreateHeap");
+        assert_eq!(results.iter().filter(|r| r.3.is_some()).count(), 1);
+        for r in &results {
+            assert_eq!(r.0, 1, "all threads must slice the leader's heap");
+            assert_eq!(r.1, 0);
+        }
+        results.sort_by_key(|r| r.2);
+        let offsets: Vec<u64> = results.iter().map(|r| r.2).collect();
+        let expected: Vec<u64> = (0..THREADS as u64).map(|i| i * STEP).collect();
+        assert_eq!(offsets, expected, "all threads must receive distinct non-overlapping slices");
     }
 }

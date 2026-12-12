@@ -1199,8 +1199,46 @@ static RESETS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// The last dispatch's render and output size.
-static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// One atomic snapshot of the last dispatch's render and output size so
+/// diagnostics/overlay never observe half of two dispatches during a resize.
+static SIZES: AtomicU64 = AtomicU64::new(0);
+
+fn pack_sizes(sizes: [u32; 4]) -> u64 {
+    if sizes.iter().any(|&side| side == 0 || side > u16::MAX as u32) {
+        return 0;
+    }
+    sizes.into_iter().fold(0, |bits, side| (bits << 16) | u64::from(side))
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+fn unpack_sizes(bits: u64) -> [u32; 4] {
+    [48, 32, 16, 0].map(|shift| ((bits >> shift) & 0xffff) as u32)
+}
+
+/// Keep the DLSS Super Resolution feature resident in VRAM while DLSS Ray
+/// Reconstruction is active on 10+ GiB cards (`VramTier::Mid`/`Large`; set
+/// `LARP_DLSS_KEEP_SR=0` to free SR when RR runs, or `1` to force on 8 GB
+/// cards). Prevents synchronous NGX feature re-creation hitches on cutscenes
+/// and fades that briefly drop back from RR to SR (skuza-oss/vodka `f66e98a0`).
+fn resolve_keep_sr_with_rr(override_val: Option<&str>, tier: crate::cardmem::VramTier) -> bool {
+    match override_val.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        _ => !matches!(tier, crate::cardmem::VramTier::Small),
+    }
+}
+
+fn keep_sr_with_rr() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let on = resolve_keep_sr_with_rr(
+            std::env::var("LARP_DLSS_KEEP_SR").ok().as_deref(),
+            crate::cardmem::vram_tier(),
+        );
+        tracing::info!(on, "DLSS: keep SR feature resident during RR (LARP_DLSS_KEEP_SR)");
+        on
+    })
+}
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
@@ -1676,14 +1714,30 @@ fn ensure_rr_feature(
     (feature, made_here)
 }
 
-fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
+fn view_to_clip(
+    planes: [f32; 2],
+    fov: f32,
+    aspect: f32,
+    captured_scale: [f32; 2],
+    depth_inverted: bool,
+) -> Option<[[f32; 4]; 4]> {
     let near = planes[0].min(planes[1]);
     let far = planes[0].max(planes[1]);
-    if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+    if !(near > 0.0 && far > near && far.is_finite()) {
         return None;
     }
-    let sx = 1.0 / ((fov / 2.0).tan() * aspect);
-    let sy = 1.0 / (fov / 2.0).tan();
+    let (sx, sy) = if captured_scale[0] > 0.05
+        && captured_scale[1] > 0.05
+        && captured_scale[0].is_finite()
+        && captured_scale[1].is_finite()
+    {
+        (captured_scale[0], captured_scale[1])
+    } else {
+        if !(fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+            return None;
+        }
+        (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan())
+    };
     let (a, b) = if depth_inverted {
         (near / (far - near), near * far / (far - near))
     } else {
@@ -1743,9 +1797,20 @@ fn set_eval_common(
     map.set_f32(c"Sharpness", 0.0);
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-    map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+    map.set_f32(c"DLSS.Pre.Exposure", sanitize_pre_exposure(pre_exposure));
     map.set_f32(c"DLSS.Exposure.Scale", 1.0);
     map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+}
+
+/// The title's pre-exposure where DLSS can use it (finite and above 0),
+/// else 1: a NaN, infinity, 0 or negative value would darken or blank
+/// the picture DLSS hands back (skuza-oss/vodka PR #151).
+fn sanitize_pre_exposure(pre_exposure: f32) -> f32 {
+    if pre_exposure.is_finite() && pre_exposure > 0.0 {
+        pre_exposure
+    } else {
+        1.0
+    }
 }
 
 /// A title resource's host copy, made readable as a draw's shader view is
@@ -1836,9 +1901,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
         }
     }
-    for (i, v) in render.iter().chain(&upscale).enumerate() {
-        SIZES[i].store(*v, Relaxed);
-    }
+    SIZES.store(pack_sizes([render[0], render[1], upscale[0], upscale[1]]), Relaxed);
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
@@ -1912,7 +1975,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         let mut rr_converted = false;
         let mut evaluated_rr = false;
-        let rr_guides = crate::rr::gather(list, render, ctx.flags, color_res);
+        let safe_pre_exposure = sanitize_pre_exposure(pre_exposure);
+        let rr_guides = crate::rr::gather(list, render, upscale, ctx.flags, color_res, safe_pre_exposure);
         crate::rr::gbuffer::advance_epoch();
         if let Some(guides) = rr_guides {
             rr_converted = guides.converted;
@@ -1922,8 +1986,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                 let rr_reset = reset || crate::rr::switching(true);
+                let output_aspect = upscale[0] as f32 / upscale[1].max(1) as f32;
                 let matrices = guides.view.and_then(|v| {
-                    view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted)
+                    view_to_clip(planes, fov, output_aspect, v.scale, depth_inverted)
                         .map(|clip| (v.world_to_view, clip))
                 });
                 let (result, rr_reset) = {
@@ -1964,8 +2029,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 state.after_foreign(list);
                 list.hold(Box::new(rr_feature));
                 if succeeded(result) {
-                    let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    drop(idle_sr);
+                    if !keep_sr_with_rr() {
+                        let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        drop(idle_sr);
+                    }
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
                     EVALUATED.fetch_add(1, Relaxed);
@@ -2183,6 +2250,48 @@ mod tests {
             assert_eq!(value.is_null(), optional, "{name:?}");
         }
     }
+
+    #[test]
+    fn pack_unpack_sizes_sanitize_pre_exposure_and_keep_sr_with_rr() {
+        use crate::cardmem::VramTier;
+
+        let sizes = [1707, 960, 2560, 1440];
+        assert_eq!(super::unpack_sizes(super::pack_sizes(sizes)), sizes);
+        assert_eq!(super::pack_sizes([1920, 0, 1920, 1080]), 0);
+        assert_eq!(super::pack_sizes([65536, 720, 1920, 1080]), 0);
+
+        assert_eq!(super::sanitize_pre_exposure(0.0), 1.0);
+        assert_eq!(super::sanitize_pre_exposure(-0.0), 1.0);
+        assert_eq!(super::sanitize_pre_exposure(-2.5), 1.0);
+        assert_eq!(super::sanitize_pre_exposure(f32::NAN), 1.0);
+        assert_eq!(super::sanitize_pre_exposure(f32::INFINITY), 1.0);
+        assert_eq!(super::sanitize_pre_exposure(f32::NEG_INFINITY), 1.0);
+        assert_eq!(super::sanitize_pre_exposure(0.25), 0.25);
+        assert_eq!(super::sanitize_pre_exposure(4.0), 4.0);
+
+        assert!(!super::resolve_keep_sr_with_rr(None, VramTier::Small));
+        assert!(super::resolve_keep_sr_with_rr(None, VramTier::Mid));
+        assert!(super::resolve_keep_sr_with_rr(None, VramTier::Large));
+        assert!(super::resolve_keep_sr_with_rr(Some("1"), VramTier::Small));
+        assert!(!super::resolve_keep_sr_with_rr(Some("0"), VramTier::Large));
+        assert!(!super::resolve_keep_sr_with_rr(Some("off"), VramTier::Mid));
+    }
+
+    #[test]
+    fn view_to_clip_prefers_exact_camera_scale_and_output_aspect() {
+        // Exact captured camera scale must override tile-rounded render aspect (1488/832 != 16/9).
+        let exact = super::view_to_clip([0.1, 1000.0], 1.0, 1488.0 / 832.0, [2.34375, 4.166667], true)
+            .expect("exact projection");
+        assert!((exact[0][0] - 2.34375).abs() < 1e-6);
+        assert!((exact[1][1] - 4.166667).abs() < 1e-6);
+        assert_eq!(exact[2][3], -1.0);
+
+        // When captured scale is absent, falls back cleanly to fov + output aspect.
+        let fallback = super::view_to_clip([0.1, 1000.0], std::f32::consts::FRAC_PI_2, 16.0 / 9.0, [0.0, 0.0], true)
+            .expect("fallback projection");
+        assert!((fallback[1][1] - 1.0).abs() < 1e-5);
+        assert!((fallback[0][0] - 9.0 / 16.0).abs() < 1e-5);
+    }
 }
 
 /// The report's line (diagnostics builds): what was counted since the last.
@@ -2194,7 +2303,7 @@ pub(crate) fn report(frames: f64) {
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
     let jitter = JITTER.lock().unwrap_or_else(|e| e.into_inner()).take();
     let jitter = jitter.map_or("none".to_owned(), |j| format!("x {:.3}..{:.3}, y {:.3}..{:.3}", j[0], j[1], j[2], j[3]));
-    let s: Vec<u32> = SIZES.iter().map(|v| v.load(Relaxed)).collect();
+    let s = unpack_sizes(SIZES.load(Relaxed));
     let pre = PRE_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let pre = pre.map_or("none".to_owned(), |(p, bad)| format!("{}..{}, {bad} not finite", p[0], p[1]));
     let fsr = crate::fsr::report(frames);

@@ -759,6 +759,65 @@ extern "system" fn release(this: This) -> u32 {
     count
 }
 
+/// Whether `LARP_PRIORITY_REWRITE` is enabled (`1`/`on`/`true`/`yes`,
+/// matching `larp-hle`'s placement module; default OFF).
+fn priority_rewrite_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_PRIORITY_REWRITE")
+                .ok()
+                .as_deref()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        )
+    })
+}
+
+/// One-time per-thread setup for the title's command-submission thread
+/// (`title: submits` / `frame_submit_thread_main`): binds it to the hot GPU
+/// cluster (`crate::host::frame_thread`, CCD0 under dual-CCD split) and, when
+/// `LARP_PRIORITY_REWRITE=1` or `LARP_OPT_RECORD_PRIORITY=1`, raises its Win32
+/// thread priority to `THREAD_PRIORITY_HIGHEST` (+2) if currently below +2 so
+/// it cannot be preempted by recording threads or background audio decoders.
+fn submit_thread_init() {
+    thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if DONE.with(std::cell::Cell::get) {
+        return;
+    }
+    DONE.with(|done| done.set(true));
+    crate::host::frame_thread();
+    if !priority_rewrite_enabled() && crate::perf_flags::opt_record_priority() != 1 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority,
+            THREAD_PRIORITY_HIGHEST,
+        };
+        // SAFETY: pseudo-handle of the calling thread.
+        unsafe {
+            let thread = GetCurrentThread();
+            let now = GetThreadPriority(thread);
+            // `THREAD_PRIORITY_ERROR_RETURN` is `i32::MAX`, so `< +2` skips errors too.
+            if now < THREAD_PRIORITY_HIGHEST.0
+                && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok()
+            {
+                tracing::info!(
+                    thread = GetCurrentThreadId(),
+                    from = now,
+                    to = THREAD_PRIORITY_HIGHEST.0,
+                    "queues: title submit thread raised to HIGHEST priority"
+                );
+            }
+        }
+    }
+}
+
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
@@ -770,6 +829,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         larp_tracy::title_thread_name("title: submits");
+        submit_thread_init();
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
@@ -1178,6 +1238,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    submit_thread_init();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]

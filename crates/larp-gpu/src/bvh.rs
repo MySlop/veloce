@@ -284,34 +284,41 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
     FAILURES.store(failures.unwrap_or(0), Ordering::Release);
 }
 
-/// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
-/// this build, none made yet, or after the device's end).
-fn arena_entry(slot: u64) -> Option<(u64, u64)> {
-    let global = ARENA.load(Ordering::Acquire) as u64;
+/// Implementation of [`arena_range`] reading the arena pointer from `global`.
+fn arena_range_from(global: u64, at: u64) -> Option<u64> {
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let entry = read::<u64>(read::<u64>(arena)? + slot).filter(|&f| f != 0)?;
-    Some((arena, entry))
+    let vtable = read::<u64>(arena).filter(|&v| v != 0)?;
+    let slots_at = vtable.checked_add(0x48)?;
+    let slots = read::<[u64; 16]>(slots_at)?;
+    let owns_entry = slots[15];
+    if owns_entry == 0 {
+        return None;
+    }
+    // SAFETY: the title's allocator's owns entry (vtable +0xC0), called as `xmem_free_bvh` calls it.
+    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(owns_entry as usize) };
+    if owns(arena, at) == 0 {
+        return None;
+    }
+    let size_entry = slots[0];
+    if size_entry == 0 {
+        return Some(0);
+    }
+    // SAFETY: the title's allocator's size entry (vtable +0x48), called as the title calls it.
+    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(size_entry as usize) };
+    Some(size(arena, at))
 }
 
-/// The size of the range the title's structure arena handed out at `at` (on its 256 bytes), 0
-/// for an address it did not hand out or without an arena. By the allocator's own size entry
-/// (its vtable's +0x48, (this, address)), which takes a lock of the title's: call it with no
-/// lock of the layer held.
-pub(crate) fn handed_out(at: u64) -> u64 {
-    let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
-    // SAFETY: the title's allocator's size entry, called as the title calls it.
-    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry as usize) };
-    size(arena, at)
-}
-
-/// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0, (this,
-/// address), what `xmem_free_bvh` asks); false without an arena. A title lock, as
-/// [`handed_out`].
-pub(crate) fn in_arena(at: u64) -> bool {
-    let Some((arena, entry)) = arena_entry(0xC0) else { return false };
-    // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
-    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(entry as usize) };
-    owns(arena, at) != 0
+/// Checks whether `at` lies in the title's structure arena's block (vtable
+/// +0xC0) and, if so, returns the size of the range the arena handed out at
+/// `at` (vtable +0x48, 0 if not handed out). Returns `None` when `at` does not
+/// lie in the arena or without an arena.
+///
+/// Reads `ARENA`, the arena's vtable pointer, and both vtable slots (`+0x48`
+/// and `+0xC0`) in 3 reads instead of 6. Both entries take a lock of the
+/// title's: call with no lock of the layer held.
+pub(crate) fn arena_range(at: u64) -> Option<u64> {
+    let global = ARENA.load(Ordering::Acquire) as u64;
+    arena_range_from(global, at)
 }
 
 /// The title's count of failed allocations of structure memory since its start (the larger of
@@ -526,5 +533,30 @@ mod tests {
         assert_eq!(super::packed_indices(buf.as_ptr() as u64), expected);
         assert_eq!(super::packed_indices(buf.as_ptr() as u64), expected);
         assert_eq!(super::packed_indices(0), 0);
+    }
+
+    #[test]
+    fn arena_range_reads_owns_and_size_via_combined_vtable_slice() {
+        extern "system" fn fake_owns(_this: u64, at: u64) -> u8 {
+            u8::from((0x1000..0x2000).contains(&at))
+        }
+        extern "system" fn fake_size(_this: u64, at: u64) -> u64 {
+            if at == 0x1200 { 4096 } else { 0 }
+        }
+        let mut vtable = [0u64; 25];
+        vtable[0x48 / 8] = fake_size as *const () as usize as u64;
+        vtable[0xC0 / 8] = fake_owns as *const () as usize as u64;
+        let arena_obj = vtable.as_ptr() as u64;
+        let global = (&raw const arena_obj) as u64;
+        let global_ptr = (&raw const global) as u64;
+
+        // Owned + handed out -> Some(4096).
+        assert_eq!(super::arena_range_from(global_ptr, 0x1200), Some(4096));
+        // Owned + not handed out (e.g. arena base) -> Some(0).
+        assert_eq!(super::arena_range_from(global_ptr, 0x1000), Some(0));
+        // Outside arena -> None.
+        assert_eq!(super::arena_range_from(global_ptr, 0x3000), None);
+        // Null global -> None.
+        assert_eq!(super::arena_range_from(0, 0x1200), None);
     }
 }

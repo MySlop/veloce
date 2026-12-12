@@ -83,6 +83,9 @@ thread_local! {
             both: false,
         })
     };
+    /// True only when [`CAST_USE`] was written to in the current draw/dispatch,
+    /// avoiding a `RefCell` borrow + clear on ~95% of pure graphics draws.
+    static CAST_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The pixel shaders of the title's decoration bake (the title:
@@ -494,6 +497,15 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// 1-slot hot cache ahead of [`Self::list_views`] (`(heap_key, chunk, view)`).
+    list_view_last: Option<(usize, usize, u32)>,
+    /// `(pipeline_addr, is_skipped, rr_flags)` cached while `self.pipeline` is unchanged:
+    /// `rr_flags` bit 0 = `71883e40620a567a` primary camera/full-res hit, bit 1 = `63381c3250b287fa` half-res hit.
+    pipeline_meta: (usize, bool, u8),
+    /// `(HostList::id, kept_pso_addrs)` so alternating pipelines on the same host list
+    /// skip redundant `list.used_pipeline` + `list.keep(&p.pso/&p.root)` mutex locks.
+    kept_pipelines_list: u64,
+    kept_pipelines: crate::host::FastSet<usize>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -594,7 +606,7 @@ impl Asker {
 }
 
 /// Slots of a [`Memo`].
-const MEMO_SLOTS: usize = 64;
+const MEMO_SLOTS: usize = 256;
 
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
 /// length), one per slot by a hash of the two (a later answer takes the
@@ -667,7 +679,7 @@ impl Memo {
             self.slots.resize_with(MEMO_SLOTS, || None);
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
+        let i = (h >> 56) as usize & (MEMO_SLOTS - 1);
         if let Some((a, l, shadow)) = &self.slots[i]
             && *a == address
             && *l == len
@@ -910,6 +922,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.list_view_last = None;
         self.tables_gone = true;
     }
 }
@@ -2379,7 +2392,7 @@ impl Sent {
         let changed = &values[range.clone()];
         add(N::RootConstants, 1);
         if compute && values.len() >= 51 && crate::rr::ready() {
-            crate::rr::note_view(values);
+            crate::rr::note_view_fallback(values);
         }
         let (l, count, offset) = (&list.list, changed.len() as u32, range.start as u32);
         // SAFETY: the caller covers the parameter. Words outside the span are
@@ -2606,6 +2619,7 @@ impl State {
             self.clear();
         }
         self.pipeline = pipeline as usize;
+        self.pipeline_meta = (0, false, 0);
     }
 
     /// Marks this draw state dirty so the next [`Self::reset`] runs a full
@@ -2680,6 +2694,10 @@ impl State {
             lent,
             singles,
             list_views,
+            list_view_last,
+            pipeline_meta,
+            kept_pipelines_list,
+            kept_pipelines,
             tables_gone,
             upload_blocks,
             part,
@@ -2756,6 +2774,10 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        *list_view_last = None;
+        *pipeline_meta = (0, false, 0);
+        *kept_pipelines_list = 0;
+        kept_pipelines.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -2825,7 +2847,11 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.pipeline = pipeline as usize;
+        let addr = pipeline as usize;
+        if self.pipeline != addr {
+            self.pipeline = addr;
+            self.pipeline_meta = (0, false, 0);
+        }
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
         #[cfg(feature = "diagnostics")]
@@ -3085,11 +3111,13 @@ impl State {
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         let collect_rr = crate::rr::gbuffer::active();
-        let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
+        let mut gb_slots = [(0usize, 0u32); 8];
+        let mut gb_len = 0usize;
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
-                if collect_rr {
-                    gb_slots.push((0, 0));
+                if collect_rr && gb_len < gb_slots.len() {
+                    gb_slots[gb_len] = (0, 0);
+                    gb_len += 1;
                 }
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
@@ -3105,9 +3133,10 @@ impl State {
                 }
                 continue;
             };
-            if collect_rr {
+            if collect_rr && gb_len < gb_slots.len() {
                 let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
-                gb_slots.push((record.resource as usize, fmt));
+                gb_slots[gb_len] = (record.resource as usize, fmt);
+                gb_len += 1;
             }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
@@ -3128,7 +3157,7 @@ impl State {
             Some(host.dsv(texture, dd.as_ref()))
         });
         if collect_rr {
-            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
+            crate::rr::gbuffer::bound(&gb_slots[..gb_len], self.depth, gb_depth_fmt);
         }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -3460,9 +3489,23 @@ impl State {
         self.prepare_for(list, indexed, false)
     }
 
+    /// Cached `is_skipped` check for `self.pipeline` (invariant until `set_pipeline`).
+    #[inline]
+    fn pipeline_is_skipped(&mut self) -> bool {
+        let addr = self.pipeline;
+        if self.pipeline_meta.0 == addr && addr != 0 {
+            return self.pipeline_meta.1;
+        }
+        let skipped = crate::pipeline::is_skipped(addr as This);
+        if addr != 0 {
+            self.pipeline_meta = (addr, skipped, 0xFF);
+        }
+        skipped
+    }
+
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Prepare {
-        if crate::pipeline::is_skipped(self.pipeline as This) {
+        if self.pipeline_is_skipped() {
             return Prepare::Dropped;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
@@ -3676,7 +3719,9 @@ impl State {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
         let l = &list.list;
-        CAST_USE.with_borrow_mut(CastUse::clear);
+        if CAST_DIRTY.replace(false) {
+            CAST_USE.with_borrow_mut(CastUse::clear);
+        }
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
@@ -3713,14 +3758,22 @@ impl State {
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso_raw = p.pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            self.host_pipeline = pso_raw;
+            let lid = list.id();
+            if self.kept_pipelines_list != lid {
+                self.kept_pipelines_list = lid;
+                self.kept_pipelines.clear();
+            }
+            if self.kept_pipelines.insert(pso_raw) {
+                list.used_pipeline(&p.name);
+                // The title may release the pipeline before it submits the list.
+                list.keep(&p.pso);
+                list.keep(&p.root);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -4585,15 +4638,15 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
-        let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+        let t0 = crate::perflog::is_enabled().then(crate::perflog::rdtsc_now);
         self.dispatch_inner(list, x, y, z, threads);
         if let Some(t0) = t0 {
-            self.rec_ns_local = self.rec_ns_local.saturating_add(t0.elapsed().as_nanos() as u64);
+            self.rec_ns_local = self.rec_ns_local.saturating_add(crate::perflog::rdtsc_delta_ns(t0));
         }
     }
 
     fn dispatch_inner(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
-        if crate::pipeline::is_skipped(self.pipeline as This) {
+        if self.pipeline_is_skipped() {
             record_dropped();
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
@@ -5451,10 +5504,10 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+        let t0 = crate::perflog::is_enabled().then(crate::perflog::rdtsc_now);
         self.dispatch_mesh_inner(list, x);
         if let Some(t0) = t0 {
-            self.rec_ns_local = self.rec_ns_local.saturating_add(t0.elapsed().as_nanos() as u64);
+            self.rec_ns_local = self.rec_ns_local.saturating_add(crate::perflog::rdtsc_delta_ns(t0));
         }
     }
 
@@ -5581,14 +5634,33 @@ impl State {
         }
     }
 
-    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+    fn observe_rr_dispatch(&mut self, p: &HostPipeline) {
         if !crate::rr::ready() {
             return;
         }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+        let rr_flags = if self.pipeline_meta.0 == self.pipeline && self.pipeline != 0 && self.pipeline_meta.2 != 0xFF {
+            self.pipeline_meta.2
+        } else {
+            let mut flags = 0u8;
+            for s in &p.stages {
+                if s.shader.hash == "71883e40620a567a" {
+                    flags |= 1;
+                } else if s.shader.hash == "63381c3250b287fa" {
+                    flags |= 2;
+                }
+            }
+            if self.pipeline != 0 {
+                self.pipeline_meta = (self.pipeline, false, flags);
+            }
+            flags
+        };
+        if rr_flags == 0 {
+            return;
+        }
+        if rr_flags & 1 != 0 {
             let words = self.probe_view_words(true, 1, 152, 0, 120);
             if !words.is_empty() {
-                crate::rr::note_view(&words);
+                crate::rr::note_view_primary(&words);
             }
             // Full-res bilateral-upsampled reflection hit distance (`Srv s1+16`, `RGBA16F`, abs(.x) meters).
             if let Some(resource) = self.resolve_table_resource(true, 1, 16) {
@@ -5597,7 +5669,7 @@ impl State {
         }
         // Half-res SSR/RT reflection hit distance (`Srv s1+16`, `RG16F`, .x meters, <0 miss).
         // Do NOT hook `s1+56` (`R32_FLOAT`): that is half-res primary camera linear depth, not hit distance.
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+        if rr_flags & 2 != 0
             && let Some(resource) = self.resolve_table_resource(true, 1, 16)
         {
             crate::rr::note_hit_distance(resource, crate::rr::HitKind::HalfResSignedMiss);
@@ -6009,8 +6081,14 @@ impl State {
                 crate::shows::listed(list_words, |word| host.cpu(table_word_slot(word)).ptr, || program_of(self.pipeline, t));
             }
         }
-        let view = match self.list_views.get(&(heap_key, target)) {
-            Some(&view) if starts.iter().all(|p| p.chunk == target) => view,
+        let found_view = match self.list_view_last {
+            Some((hk, ch, v)) if hk == heap_key && ch == target => Some(v),
+            _ => self.list_views.get(&(heap_key, target)).copied().inspect(|&v| {
+                self.list_view_last = Some((heap_key, target, v));
+            }),
+        };
+        let view = match found_view {
+            Some(view) if starts.iter().all(|p| p.chunk == target) => view,
             _ => {
                 once!("draw: dropped, a stage's table lists could not be put in one scratch chunk");
                 return None;
@@ -6468,12 +6546,14 @@ impl State {
             return None;
         };
         let chunk = buffer.as_raw() as usize;
-        if !self.list_views.contains_key(&(heap_key, chunk)) {
+        let hit_last = matches!(self.list_view_last, Some((hk, ch, _)) if hk == heap_key && ch == chunk);
+        if !hit_last && !self.list_views.contains_key(&(heap_key, chunk)) {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
             host.raw_at(view, &buffer, 0, width);
             self.list_views.insert((heap_key, chunk), view);
+            self.list_view_last = Some((heap_key, chunk, view));
         }
         Some((chunk, offset, to))
     }
@@ -6979,10 +7059,10 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+        let t0 = crate::perflog::is_enabled().then(crate::perflog::rdtsc_now);
         self.draw_inner(list, vertices, instances, first, first_instance);
         if let Some(t0) = t0 {
-            self.rec_ns_local = self.rec_ns_local.saturating_add(t0.elapsed().as_nanos() as u64);
+            self.rec_ns_local = self.rec_ns_local.saturating_add(crate::perflog::rdtsc_delta_ns(t0));
         }
     }
 
@@ -7308,10 +7388,10 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+        let t0 = crate::perflog::is_enabled().then(crate::perflog::rdtsc_now);
         self.draw_indexed_inner(list, indices, instances, first, base, first_instance);
         if let Some(t0) = t0 {
-            self.rec_ns_local = self.rec_ns_local.saturating_add(t0.elapsed().as_nanos() as u64);
+            self.rec_ns_local = self.rec_ns_local.saturating_add(crate::perflog::rdtsc_delta_ns(t0));
         }
     }
 
@@ -7398,10 +7478,10 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> Prepare {
-        let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+        let t0 = crate::perflog::is_enabled().then(crate::perflog::rdtsc_now);
         let res = self.execute_indirect_inner(list, spec, arguments, count);
         if let Some(t0) = t0 {
-            self.rec_ns_local = self.rec_ns_local.saturating_add(t0.elapsed().as_nanos() as u64);
+            self.rec_ns_local = self.rec_ns_local.saturating_add(crate::perflog::rdtsc_delta_ns(t0));
         }
         res
     }
@@ -8170,7 +8250,10 @@ fn readable(
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
                 // the command's use of it is the write, as the console
                 // reads the memory as it is.
-                let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(*resource));
+                let written_here = side.cast && {
+                    CAST_DIRTY.set(true);
+                    CAST_USE.with_borrow_mut(|c| c.read(*resource))
+                };
                 if !written_here {
                     const SHADER_READ: u32 = 0x40 | 0x80;
                     list.uses(this, copy, SHADER_READ);
@@ -8225,7 +8308,10 @@ fn readable(
                     // title's barrier into that layout on
                     // (`HostList::twin_in`).
                     Some(twin) => list.holds_twin(twin),
-                    None => CAST_USE.with_borrow_mut(|c| c.wrote(*resource)),
+                    None => {
+                        CAST_DIRTY.set(true);
+                        CAST_USE.with_borrow_mut(|c| c.wrote(*resource));
+                    }
                 }
             }
         }

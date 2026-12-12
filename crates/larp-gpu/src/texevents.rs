@@ -105,10 +105,14 @@ const BUFFER: u32 = 1;
 /// The most upload bytes that wait for a submission; past it an event's
 /// bytes are read and detiled at the drain instead.
 const BOUND: u64 = 256 << 20;
-/// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
-const ARENA: u64 = 32 << 20;
+/// Upload memory is cut from recycled 16 MiB arenas (four per 64 MiB
+/// `Bucket::Upload` heap); a request over [`OWN_UPLOAD`] gets a buffer of its own.
+const ARENA: u64 = 16 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+/// Bounded ring of retired 16 MiB upload arenas kept for reuse (`ARENA_RING_MAX * ARENA` = 128 MiB max).
+const ARENA_RING_MAX: usize = 8;
+/// Idle timeout before unused recycled upload arenas are released back to `heaps`.
+const ARENA_IDLE_MS: u64 = 30_000;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
@@ -430,6 +434,9 @@ pub(crate) struct Hosted {
     desc: D3D12_RESOURCE_DESC,
     /// The title's description it is made from ([`Shape`]'s).
     title: [u32; 14],
+    /// Conservative card-byte estimate derived from `Shape`'s console layout
+    /// (avoids extra `GetResourceAllocationInfo` calls on `make_early`).
+    estimated_bytes: u64,
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
@@ -769,9 +776,11 @@ impl Hosted {
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
+        let estimated_bytes = if shape.base == 0 { shape.layout.size } else { shape.size as u64 };
         Some(Hosted {
             desc,
             title: shape.desc,
+            estimated_bytes,
             made: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
@@ -875,14 +884,10 @@ impl Hosted {
         made
     }
 
-    /// What its texture would take of the card, from its description,
-    /// before it is made: for the bytes made early ([`Undrained::has_room`]).
-    /// `None`: no host, or the host would not say.
-    pub(crate) fn bytes_estimate(&self) -> Option<u64> {
-        let host = crate::host::host()?;
-        // SAFETY: a plain query on a live device.
-        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[self.desc]) };
-        (info.SizeInBytes != u64::MAX).then_some(info.SizeInBytes)
+    /// Conservative estimate of what this texture takes on the card, derived
+    /// from its console layout without calling D3D12 `GetResourceAllocationInfo`.
+    pub(crate) fn bytes_estimate(&self) -> u64 {
+        self.estimated_bytes
     }
 
     /// It is given to be made early: `false` if it was before
@@ -1200,23 +1205,24 @@ struct Registry {
     entries: BTreeMap<u64, Entry>,
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
-    /// textures.
-    by_handle: BTreeMap<u64, Shown>,
+    /// textures. Slot and handle lookups are exact; only `entries` and
+    /// `by_address` need ordered ranges for address-interval releases.
+    by_handle: crate::host::FastMap<u64, Shown>,
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
     /// is not the slot's own ([`hold`]).
-    written: BTreeMap<u64, u64>,
+    written: crate::host::FastMap<u64, u64>,
     by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
+    lingering: crate::host::FastMap<u64, (Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
-    waiting: BTreeMap<u64, Vec<Entry>>,
+    waiting: crate::host::FastMap<u64, Vec<Entry>>,
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
@@ -1226,12 +1232,36 @@ impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        self.forget_slot(handle);
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
+        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+            self.forget_slot(handle);
+            return;
+        };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
+        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words };
+        // A mip change often rebinds the same slot at the same address.
+        // Preserve the reverse index and its allocation in this common case.
+        if let Some(old) = self.by_handle.get_mut(&handle)
+            && old.address == at
+            && let Some(slots) = self.by_address.get_mut(&at)
+            && let Some(pos) = slots.iter().position(|(slot, _)| *slot == handle)
+        {
+            self.lingering.remove(&handle);
+            *old = shown;
+            let texture = &mut slots[pos].1;
+            if !Arc::ptr_eq(texture, hosted) {
+                *texture = hosted.clone();
+            }
+            // Match `forget_slot` followed by `push`, including the order in
+            // which the next drain will remake the other copied slots.
+            if pos + 1 < slots.len() {
+                slots[pos..].rotate_left(1);
+            }
+            return;
+        }
+        self.forget_slot(handle);
+        self.by_handle.insert(handle, shown);
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
@@ -1481,11 +1511,14 @@ fn send_late(late: &Arc<Late>) {
             let shared = Arc::clone(&shared);
             let work = move || {
                 // Only worker 0 inherits `frame_thread()` (`ABOVE_NORMAL`), matching
-                // the single-worker baseline; helper workers stay at normal priority so
+                // the single-worker baseline; helper workers (`i > 0`) stay at normal
+                // priority and pin to the background CCD (`background_thread()`) so
                 // they parallelize streaming bursts without preempting title/recording
-                // threads on saturated 6C/12T hosts.
+                // threads on CCD0.
                 if i == 0 {
                     crate::host::frame_thread();
+                } else {
+                    crate::host::background_thread();
                 }
                 let (lock, ready) = &*shared;
                 loop {
@@ -1528,10 +1561,102 @@ fn send_late(late: &Arc<Late>) {
     }
 }
 
+/// Returns the current COM reference count of `resource` via net-zero `AddRef` + `Release`.
+fn com_refcount(resource: &ID3D12Resource) -> u32 {
+    use windows::core::{IUnknown_Vtbl, Interface};
+    let raw = resource.as_raw();
+    // SAFETY: `resource` is a live COM `ID3D12Resource` inheriting `IUnknown`,
+    // whose vtable starts with `IUnknown_Vtbl`.
+    unsafe {
+        let vtbl = &*(*raw.cast::<*const IUnknown_Vtbl>());
+        (vtbl.AddRef)(raw);
+        (vtbl.Release)(raw)
+    }
+}
+
 struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
+    /// Baseline COM refcount captured when this arena was allocated (normally 1).
+    base_refs: u32,
+}
+
+impl Arena {
+    /// True once every external CPU cut, queued op, and GPU retirement reference
+    /// to this arena's upload buffer has been dropped.
+    fn is_sole_owner(&self) -> bool {
+        com_refcount(&self.buffer) <= self.base_refs
+    }
+}
+
+struct Recycled<T> {
+    arena: T,
+    /// Highest submission started when this arena stopped being current.
+    sent_in: u64,
+    /// First timestamp (ms) at which this arena was seen reusable while idle.
+    idle_since: Option<u64>,
+}
+
+/// Bounded FIFO ring of retired upload arenas recycled once both
+/// `sent_in <= finished` and no external references remain (`sole_owner`).
+struct ArenaRing<T> {
+    entries: std::collections::VecDeque<Recycled<T>>,
+    cap: usize,
+}
+
+impl<T> Default for ArenaRing<T> {
+    fn default() -> Self {
+        Self::new(ARENA_RING_MAX)
+    }
+}
+
+impl<T> ArenaRing<T> {
+    fn new(cap: usize) -> Self {
+        Self { entries: std::collections::VecDeque::new(), cap }
+    }
+
+    /// Pushes a retired arena into the ring, returning any oldest evicted arena
+    /// so the caller can drop it outside the queue lock.
+    fn push(&mut self, arena: T, sent_in: u64) -> Option<T> {
+        if self.cap == 0 {
+            return Some(arena);
+        }
+        self.entries.push_back(Recycled { arena, sent_in, idle_since: None });
+        if self.entries.len() > self.cap {
+            self.entries.pop_front().map(|r| r.arena)
+        } else {
+            None
+        }
+    }
+
+    /// Pops the oldest arena whose submission finished and whose buffer has no
+    /// remaining external CPU/GPU owners.
+    fn take_reusable(&mut self, finished: u64, sole_owner: impl Fn(&T) -> bool) -> Option<T> {
+        let idx = self.entries.iter().position(|r| r.sent_in <= finished && sole_owner(&r.arena))?;
+        self.entries.remove(idx).map(|r| r.arena)
+    }
+
+    /// Releases recycled arenas that have remained reusable and idle for at
+    /// least `idle_ms` milliseconds. Returned arenas are dropped outside locks.
+    fn trim(&mut self, finished: u64, now_ms: u64, idle_ms: u64, sole_owner: impl Fn(&T) -> bool) -> Vec<T> {
+        let mut released = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            let entry = &mut self.entries[i];
+            if entry.sent_in <= finished && sole_owner(&entry.arena) {
+                let since = *entry.idle_since.get_or_insert(now_ms);
+                if now_ms.saturating_sub(since) >= idle_ms {
+                    if let Some(removed) = self.entries.remove(i) {
+                        released.push(removed.arena);
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        released
+    }
 }
 
 #[derive(Default)]
@@ -1545,6 +1670,8 @@ struct Queue {
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
+    /// Bounded ring of retired 16 MiB arenas awaiting reuse once GPU work finishes.
+    recycled: ArenaRing<Arena>,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
     objects: Vec<ObjectUpload>,
@@ -1582,18 +1709,19 @@ fn make_upload(want: Want) -> Option<Made> {
         Want::Arena => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            let base_refs = com_refcount(&buffer);
+            Made::Arena(Arena { buffer, data, used: 0, base_refs })
         }
     })
 }
 
 impl Queue {
-    /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
-    /// what must be made first. `made`, memory made for an earlier `Want` of
-    /// the same `len`: a buffer of its own is taken; an arena replaces the
-    /// current one only if that still lacks room. What is not used any more
-    /// (the made arena, or the one it replaced) is handed back, to be let go
-    /// after the lock.
+    /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena (or a
+    /// recycled 16 MiB arena whose GPU work finished), or what must be made
+    /// first. `made`, memory made for an earlier `Want` of the same `len`: a
+    /// buffer of its own is taken; an arena replaces the current one only if
+    /// that still lacks room. Any evicted/unused arena is returned as `spare`
+    /// to be dropped outside the queue lock.
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
         if len > OWN_UPLOAD {
             return match made {
@@ -1602,14 +1730,24 @@ impl Queue {
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
-            match made {
-                Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
-                _ => return Err(Want::Arena),
+        let mut spare = None;
+        if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+            let next = match made {
+                Some(Made::Arena(a)) => Some(a),
+                _ => self.recycled.take_reusable(crate::host::finished(), Arena::is_sole_owner),
+            };
+            match next {
+                Some(mut a) => {
+                    a.used = 0;
+                    if let Some(old) = self.arena.replace(a) {
+                        spare = self.recycled.push(old, crate::host::started()).map(Made::Arena);
+                    }
+                }
+                None => return Err(Want::Arena),
             }
         } else {
-            made
-        };
+            spare = made;
+        }
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
@@ -1627,34 +1765,47 @@ impl Queue {
 /// ([`make_upload`]), so that the drains are not held up by a creation;
 /// then the lock is taken again, `may` decided again, and the cut made
 /// with the new memory, which replaces the arena only if it still lacks
-/// room (another cut may have made one meanwhile; the spare is let go after
+/// room (another cut may have made one meanwhile; any spare is dropped after
 /// the lock).
 static ARENA_MAKE: Mutex<()> = Mutex::new(());
 
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let want = {
+    let mut then = Some(then);
+    let (res, spare) = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
         if !may(q) {
             return None;
         }
         match q.cut(len, None) {
-            Ok((cut, _)) => return Some(then(q, cut)),
-            Err(want) => want,
+            Ok((cut, spare)) => (Ok(then.take().unwrap()(q, cut)), spare),
+            Err(want) => (Err(want), None),
         }
+    };
+    drop(spare);
+    let want = match res {
+        Ok(r) => return Some(r),
+        Err(want) => want,
     };
     // Serialize shared arena creation across concurrent dstorage workers so a
     // full arena triggers one `make_upload(Want::Arena)` instead of a 16-way
     // thundering herd. Own buffers (`Want::Own`) bypass this lock.
     let _arena_guard = matches!(want, Want::Arena).then(|| ARENA_MAKE.lock().unwrap_or_else(|e| e.into_inner()));
     if matches!(want, Want::Arena) {
-        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let q = g.get_or_insert_with(Queue::default);
-        if !may(q) {
-            return None;
-        }
-        if let Ok((cut, _)) = q.cut(len, None) {
-            return Some(then(q, cut));
+        let (retry, spare) = {
+            let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let q = g.get_or_insert_with(Queue::default);
+            if !may(q) {
+                return None;
+            }
+            match q.cut(len, None) {
+                Ok((cut, spare)) => (Some(then.take().unwrap()(q, cut)), spare),
+                Err(_) => (None, None),
+            }
+        };
+        drop(spare);
+        if let Some(r) = retry {
+            return Some(r);
         }
     }
     let made = make_upload(want)?;
@@ -1666,11 +1817,25 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
         return None;
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
-    let r = then(q, cut);
+    let r = then.take().unwrap()(q, cut);
     drop(g);
     drop(_arena_guard);
     drop(spare);
     Some(r)
+}
+
+/// Releases recycled 16 MiB upload arenas whose GPU work has finished and
+/// that have sat idle for at least [`ARENA_IDLE_MS`] (30 s). Called from
+/// `host::sweep()` and lazily during [`take`].
+pub(crate) fn trim_uploads(finished: u64, now_ms: u64) {
+    let released = {
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_mut() {
+            Some(q) => q.recycled.trim(finished, now_ms, ARENA_IDLE_MS, Arena::is_sole_owner),
+            None => return,
+        }
+    };
+    drop(released);
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
@@ -2048,7 +2213,11 @@ pub(crate) fn left(view: &View) {
 /// The entry at `address` is another's, or none, from now on: a staged view
 /// of it (`crate::descriptor::stage`) is made again at its next use.
 fn told(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    if crate::mips::is_handle(address) {
+        crate::descriptor::stage::mips_changed(&[address]);
+    } else {
+        crate::descriptor::stage::changed(address, address + 1);
+    }
 }
 
 /// Why [`lookup`] found no host texture for a record.
@@ -2192,8 +2361,16 @@ fn find(r: &Registry, view: &View) -> Found {
     if address == 0 {
         return Found::none(Miss::NoMemory, None);
     }
-    let key = crate::resource::placed_desc_key(resource);
-    let e = match r.entries.get(&address) {
+    find_entry(r.entries.get(&address), address, crate::resource::placed_desc_key(resource), desc)
+}
+
+/// Resolve the view from the same entry that [`hold`] examines, avoiding a
+/// duplicate `BTreeMap` lookup while preserving refused-view diagnostics.
+fn find_entry(entry: Option<&Entry>, address: u64, key: [u32; 14], desc: &[u32; 16]) -> Found {
+    if address == 0 {
+        return Found::none(Miss::NoMemory, None);
+    }
+    let e = match entry {
         Some(e) if e.key == key => e,
         Some(_) => return Found::none(Miss::Other, Some(NO_TEXTURE_OTHER)),
         None if crate::mips::is_handle(address) => return Found::none(Miss::Creation, Some(CREATION_NULL)),
@@ -2568,8 +2745,9 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
-        // decision is taken under.
-        let texture = find(r, view);
+        // decision is taken under, reusing one `entries` lookup.
+        let entry = r.entries.get(&address);
+        let texture = find_entry(entry, address, new_key, desc);
         // What the slot shows: a texture of the registry, or one whose
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
@@ -2577,7 +2755,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let Some(new) = entry.filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
@@ -2783,22 +2961,54 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
         && (big[6] >> shift).max(1) == small[6]
 }
 
+/// Marks up to `limit` ready entries in `entries` as due and returns their
+/// handles, leaving excess ready entries untouched (still holding their values
+/// with `due == false`) for subsequent submissions.
+fn take_due_from<T>(
+    entries: &mut BTreeMap<u64, T>,
+    limit: usize,
+    is_ready: impl Fn(&T) -> bool,
+    mark_due: impl Fn(&mut T),
+) -> Vec<u64> {
+    let mut due = Vec::new();
+    if limit == 0 {
+        return due;
+    }
+    for (&handle, entry) in entries.iter_mut() {
+        if due.len() >= limit {
+            break;
+        }
+        if is_ready(entry) {
+            mark_due(entry);
+            due.push(handle);
+        }
+    }
+    due
+}
+
 /// The held slots whose texture's copy now runs before every list that can
 /// read them, or whose texture left the registry, marked due: the drain
 /// makes each again (`Host::texture_send`, at every submission), and
 /// [`hold`] decides it from its record.
+#[allow(dead_code)]
 pub(crate) fn due() -> Vec<u64> {
-    let mut due = Vec::new();
-    if HOLDING.load(Relaxed) > 0 {
-        let mut held = held();
-        due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
-            |(&handle, h)| {
-                h.due = true;
-                handle
-            },
-        ));
+    due_capped(usize::MAX)
+}
+
+/// Paced variant of [`due`]: marks at most `limit` ready held slots as due
+/// per submission, leaving excess ready entries safely in [`HELD`] (with their
+/// `Arc<Hosted>` kept alive and `due == false`) for the next submission.
+pub(crate) fn due_capped(limit: usize) -> Vec<u64> {
+    if limit == 0 || HOLDING.load(Relaxed) == 0 {
+        return Vec::new();
     }
-    due
+    let mut held = held();
+    take_due_from(
+        &mut held,
+        limit,
+        |h| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader(),
+        |h| h.due = true,
+    )
 }
 
 /// Slots that show a texture whose memory the title released: the
@@ -2834,8 +3044,16 @@ pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
 /// until its hold ends (the flip makes it), and so does one the title freed
 /// until `crate::slotfree` gives it back ([`slot_returning`] makes it); one
 /// made from a record since is not among them.
+#[allow(dead_code)]
 pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
-    if LINGERING.load(Relaxed) == 0 {
+    lingered_capped(finished, usize::MAX)
+}
+
+/// Paced variant of [`lingered`]: drains at most `limit` expired linger
+/// entries per submission, leaving excess expired entries safely in [`LINGER`]
+/// (with their `Arc<Hosted>` alive) for the next submission.
+pub(crate) fn lingered_capped(finished: u64, limit: usize) -> Vec<(u64, Arc<Hosted>)> {
+    if limit == 0 || LINGERING.load(Relaxed) == 0 {
         return Vec::new();
     }
     let frame = crate::frame::current();
@@ -2847,7 +3065,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
-        while i < all.len() {
+        while i < all.len() && over.len() < limit {
             let (number, since, handle, _) = &all[i];
             if *number <= finished
                 && since + LINGER_FRAMES <= frame
@@ -3238,6 +3456,9 @@ pub(crate) fn handle_sent_batch(sent: &[(u64, Arc<Hosted>, bool)]) {
     let mut retired = Vec::new();
     with_registry(|r| {
         for (handle, hosted, _) in sent {
+            if r.waiting.is_empty() {
+                break;
+            }
             let Some(waiting) = r.waiting.get_mut(handle) else { continue };
             let Some(at) = waiting.iter().position(|e| Arc::ptr_eq(&e.hosted, hosted)) else { continue };
             let mut ahead: Vec<Entry> = waiting.drain(..=at).collect();
@@ -3264,7 +3485,8 @@ pub(crate) fn handle_sent_batch(sent: &[(u64, Arc<Hosted>, bool)]) {
     });
     drop(retired);
     if !made_handles.is_empty() {
-        crate::descriptor::stage::changed_points(&made_handles);
+        distinct_handles(&mut made_handles);
+        crate::descriptor::stage::mips_changed(&made_handles);
     }
 }
 
@@ -4346,6 +4568,34 @@ fn drain_unread_with<T>(unread: &[T], mut is_waiting: impl FnMut(&T) -> bool, mu
     }
 }
 
+/// First occurrence in drain order. The small case needs no hash table.
+/// No slot or address is remembered across a drain or a publication.
+fn distinct_handles(handles: &mut Vec<u64>) {
+    let total = handles.len();
+    if total <= 1 {
+        return;
+    }
+    if handles.is_sorted() {
+        handles.dedup();
+        return;
+    }
+    if total <= 8 {
+        let mut seen = [0u64; 8];
+        let mut n = 0usize;
+        handles.retain(|h| {
+            if seen[..n].contains(h) {
+                return false;
+            }
+            seen[n] = *h;
+            n += 1;
+            true
+        });
+        return;
+    }
+    let mut seen = crate::host::FastSet::with_capacity_and_hasher(total, Default::default());
+    handles.retain(|&h| seen.insert(h));
+}
+
 pub(crate) fn take() -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
@@ -4363,7 +4613,7 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
-    let (pending, mirrors, unbind) = loop {
+    let (pending, mut mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
@@ -4392,6 +4642,14 @@ pub(crate) fn take() -> Option<Drained> {
         }
     };
     add(DRAINS, 1);
+    static LAST_ARENA_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = crate::host::now_ms();
+    let last_trim = LAST_ARENA_TRIM_MS.load(Relaxed);
+    if now_ms >= last_trim.saturating_add(5_000)
+        && LAST_ARENA_TRIM_MS.compare_exchange(last_trim, now_ms, Relaxed, Relaxed).is_ok()
+    {
+        trim_uploads(crate::host::finished(), now_ms);
+    }
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
@@ -4411,6 +4669,9 @@ pub(crate) fn take() -> Option<Drained> {
         }
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
+    // Mirrors remake the *current* record after all uploads, with no
+    // publication in between. Keep each slot's first request.
+    distinct_handles(&mut mirrors);
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
     Some(Drained { unbind, uploads, mirrors })
@@ -6059,5 +6320,113 @@ mod early_tests {
         assert_eq!(made, Some(5), "the drain took the one made early");
         assert!(waited.is_some_and(|w| w >= std::time::Duration::from_millis(40)), "its wait is timed: {waited:?}");
         assert_eq!(makings.load(Relaxed), 1, "made once");
+    }
+
+    #[test]
+    fn distinct_handles_preserves_first_seen_order() {
+        let mut empty = Vec::new();
+        super::distinct_handles(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut sorted = vec![1, 1, 2, 3, 3, 3, 9];
+        super::distinct_handles(&mut sorted);
+        assert_eq!(sorted, [1, 2, 3, 9]);
+
+        let mut small = vec![5, 2, 5, 1, 2, 9];
+        super::distinct_handles(&mut small);
+        assert_eq!(small, [5, 2, 1, 9]);
+
+        let mut large = vec![9, 4, 7, 4, 2, 9, 1, 8, 3, 7, 5, 2, 6, 1];
+        super::distinct_handles(&mut large);
+        assert_eq!(large, [9, 4, 7, 2, 1, 8, 3, 5, 6]);
+    }
+}
+
+#[cfg(test)]
+mod round4_texevents_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::{ARENA, ARENA_IDLE_MS, ArenaRing, take_due_from};
+
+    #[test]
+    fn arena_ring_recycles_only_after_gpu_finish_and_sole_ownership_and_trims_idle() {
+        assert_eq!(ARENA, 16 << 20);
+        let mut ring = ArenaRing::new(2);
+        let a = Arc::new(1u32);
+        let b = Arc::new(2u32);
+        let c = Arc::new(3u32);
+        // External handle simulating an in-flight Op::Upload or retire_release hold on `a`.
+        let hold_a = a.clone();
+
+        assert!(ring.push(a.clone(), 10).is_none());
+        assert!(ring.push(b.clone(), 12).is_none());
+        drop((a, b));
+
+        // Submission 10 finished, but `hold_a` still keeps refcount == 2 -> cannot reuse `a`.
+        assert!(ring.take_reusable(10, |x| Arc::strong_count(x) == 1).is_none());
+        // Submission 11 finished: `b` needs 12, `a` still held -> none reusable.
+        assert!(ring.take_reusable(11, |x| Arc::strong_count(x) == 1).is_none());
+        // Submission 12 finished: `b` is sole-owned and finished -> recycled!
+        let reused_b = ring.take_reusable(12, |x| Arc::strong_count(x) == 1).expect("b reusable at 12");
+        assert_eq!(*reused_b, 2);
+
+        // Drop `hold_a`: `a` is now sole-owned and finished -> recycled!
+        drop(hold_a);
+        let reused_a = ring.take_reusable(12, |x| Arc::strong_count(x) == 1).expect("a reusable once dropped");
+        assert_eq!(*reused_a, 1);
+
+        // Bounded capacity: pushing 3 entries into cap=2 evicts the oldest.
+        assert!(ring.push(reused_a, 20).is_none());
+        assert!(ring.push(reused_b, 21).is_none());
+        let evicted = ring.push(c, 22).expect("evicts oldest when over cap");
+        assert_eq!(*evicted, 1);
+
+        // Idle trim: first observation records `idle_since`, second after ARENA_IDLE_MS releases.
+        assert!(ring.trim(21, 10_000, ARENA_IDLE_MS, |x| Arc::strong_count(x) == 1).is_empty());
+        assert!(ring.trim(21, 10_000 + ARENA_IDLE_MS - 1, ARENA_IDLE_MS, |x| Arc::strong_count(x) == 1).is_empty());
+        let trimmed = ring.trim(21, 10_000 + ARENA_IDLE_MS, ARENA_IDLE_MS, |x| Arc::strong_count(x) == 1);
+        assert_eq!(trimmed.len(), 1);
+        assert_eq!(*trimmed[0], 2);
+        // Entry `c` (sent_in == 22) is still retained while finished == 21.
+        assert!(ring.take_reusable(21, |x| Arc::strong_count(x) == 1).is_none());
+        assert_eq!(*ring.take_reusable(22, |x| Arc::strong_count(x) == 1).unwrap(), 3);
+    }
+
+    #[test]
+    fn due_capped_paces_ready_entries_and_preserves_deferred_holds() {
+        struct MockHeld {
+            ready: bool,
+            due: bool,
+            _held: Arc<u32>,
+        }
+        let tex = Arc::new(42u32);
+        let mut map = BTreeMap::new();
+        map.insert(10, MockHeld { ready: true, due: false, _held: tex.clone() });
+        map.insert(20, MockHeld { ready: false, due: false, _held: tex.clone() });
+        map.insert(30, MockHeld { ready: true, due: false, _held: tex.clone() });
+        map.insert(40, MockHeld { ready: true, due: false, _held: tex.clone() });
+
+        // Cap = 0 takes nothing and leaves all entries untouched.
+        assert!(take_due_from(&mut map, 0, |h| h.ready, |h| h.due = true).is_empty());
+        assert!(map.values().all(|h| !h.due));
+
+        // Cap = 2 takes ready handles 10 and 30 (skipping unready 20), leaving 40 deferred with `due == false`.
+        let batch1 = take_due_from(&mut map, 2, |h| h.ready, |h| h.due = true);
+        assert_eq!(batch1, vec![10, 30]);
+        assert!(map[&10].due);
+        assert!(!map[&20].due);
+        assert!(map[&30].due);
+        assert!(!map[&40].due);
+        // Simulate flip removing batch1; deferred entry 40 still keeps `tex` alive.
+        for h in batch1 {
+            map.remove(&h);
+        }
+        assert_eq!(Arc::strong_count(&tex), 3); // `tex` + entries 20 & 40
+
+        // Next submission drains the remaining ready entry 40.
+        let batch2 = take_due_from(&mut map, 2, |h| h.ready, |h| h.due = true);
+        assert_eq!(batch2, vec![40]);
+        assert!(map[&40].due);
     }
 }

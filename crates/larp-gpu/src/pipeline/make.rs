@@ -2063,7 +2063,11 @@ fn note_hold_ended() {
 
 /// Called when the detour of the title's render-phase build is placed.
 pub(crate) fn render_phases_hooked() {
-    PHASES_HOOKED.store(true, Ordering::Relaxed);
+    PHASES_HOOKED.store(true, Ordering::Release);
+}
+
+pub(super) fn phases_hooked() -> bool {
+    PHASES_HOOKED.load(Ordering::Acquire)
 }
 
 /// Whether a creation now falls in the world's load: the render-phase
@@ -2090,6 +2094,7 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+        crate::host::background_thread();
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
@@ -2203,8 +2208,12 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// more coming before a button is pressed. Held once: the pipelines the title creates
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
-pub fn holding_input() -> bool {
+pub(super) fn startup_active() -> bool {
     HOLD.load(Ordering::Relaxed)
+}
+
+pub fn holding_input() -> bool {
+    startup_active()
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -2396,6 +2405,7 @@ fn progress() {
     /// How often the warm-start line may repeat while a long rebuild runs.
     const WARM_EVERY: Duration = Duration::from_secs(30);
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
+        crate::host::background_thread();
         // The listing worker can already have finished work when this thread starts.
         let mut batch_from = 0;
         let mut previous = CacheCounts::default();
@@ -3264,6 +3274,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
         builder = builder.stack_size(stack);
     }
     let spawned = builder.spawn(move || {
+        crate::host::background_thread();
         WORKER_SLOT.set(slot);
         register_worker(slot);
         // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a worker past
