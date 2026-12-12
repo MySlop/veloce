@@ -1010,10 +1010,11 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    if let Some(host) = host_list(this) {
+    with_state_raw(this, false, |host, state| {
+        state.flush_counters();
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
-    }
+    });
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
@@ -1346,44 +1347,45 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         thread_local! {
-            static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
+            static BARRIER_SCRATCH: std::cell::RefCell<(Vec<crate::barriers::Transition>, Vec<Barrier>)> =
                 Default::default();
         }
-        let mut host: Vec<Barrier> = TRANSITIONS.with_borrow_mut(|transitions| {
+        BARRIER_SCRATCH.with_borrow_mut(|(transitions, host)| {
             transitions.clear();
-            let host = barriers
-                .iter()
-                .filter_map(|b| host_barrier(list, b, transitions))
-                .collect();
+            host.clear();
+            for b in barriers {
+                if let Some(hb) = host_barrier(list, b, transitions) {
+                    host.push(hb);
+                }
+            }
             crate::barriers::title_transitions(list, transitions);
-            host
+            // Buffers have host copies, not resources the barrier can name:
+            // a barrier on one waits for every shader write before it.
+            if barriers.iter().any(|b| {
+                b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            }) {
+                host.push(UAV_BARRIER);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
+            if !host.is_empty() {
+                list.noted_barrier();
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::other_barrier(list);
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+                // SAFETY: the same layout; borrowed resource pointers, never
+                // released through this slice.
+                let host_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                        host.len(),
+                    )
+                };
+                // SAFETY: an open list and live resources.
+                unsafe { list.list.ResourceBarrier(host_slice) };
+            }
         });
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-        }
-        if !host.is_empty() {
-            list.noted_barrier();
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::other_barrier(list);
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
-        }
     }
     0
 }
@@ -1792,9 +1794,8 @@ fn transient_copy_buffer(
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON,
     };
-    crate::heaps::buffer(
+    crate::heaps::transient_buffer(
         &host.device,
-        crate::heaps::Kind::Card,
         crate::hostmem::Pool::Bind,
         size,
         D3D12_RESOURCE_STATE_COMMON,

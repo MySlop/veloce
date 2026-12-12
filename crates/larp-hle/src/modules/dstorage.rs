@@ -3273,11 +3273,18 @@ mod queue_tests {
         let array = status_array_for_test(1);
         let mut lanes = test_lanes(32 << 20);
         lanes.lanes.insert(1, Lane::new(0, 8));
-        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), into));
-        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, 0));
-        lanes.submit(1);
+        let destinations = Arc::clone(&lanes.destinations);
+        lanes.submit(
+            1,
+            vec![
+                Command::Read(QueuedRequest::new(test_req(16, 0)), into),
+                test_status(array, 0),
+            ],
+            false,
+        );
         let scheduler = Scheduler {
             lanes: Mutex::new(lanes),
+            destinations,
             work: Condvar::new(),
             finished: Condvar::new(),
             workers_started: AtomicUsize::new(1),

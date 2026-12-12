@@ -427,12 +427,97 @@ struct Buffer {
     check: Option<Box<Check>>,
 }
 
-/// A transient buffer's bytes, freed with the last reference to them: the
-/// map's, and one per storage request that names memory in them, from the
-/// request's enqueue to its end ([`Hold`]).
+/// Bounded pool of reusable staging buffers for [`Memory`] so streaming bursts
+/// reuse warm physical pages instead of triggering `VirtualAlloc` + tens of
+/// thousands of zero page faults + `VirtualFree` on every mip wave.
+const MEMORY_POOL_MAX_BYTES: usize = 96 << 20;
+const MEMORY_POOL_MAX_ENTRY: usize = 48 << 20;
+const MEMORY_POOL_IDLE_MS: u64 = 5_000;
+
+struct MemoryPool {
+    entries: Vec<(Vec<u8>, u64)>,
+    bytes: usize,
+}
+
+impl MemoryPool {
+    const fn new() -> Self {
+        Self { entries: Vec::new(), bytes: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Option<Vec<u8>> {
+        let max_cap = len.saturating_mul(2).max(len.saturating_add(64 << 10));
+        let idx = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (b, _))| b.capacity() >= len && b.capacity() <= max_cap)
+            .min_by_key(|(_, (b, _))| b.capacity())
+            .map(|(i, _)| i)?;
+        let (buf, _) = self.entries.swap_remove(idx);
+        self.bytes = self.bytes.saturating_sub(buf.capacity());
+        Some(buf)
+    }
+
+    fn put(&mut self, buf: Vec<u8>, now_ms: u64) -> Vec<Vec<u8>> {
+        let cap = buf.capacity();
+        if cap == 0 || cap > MEMORY_POOL_MAX_ENTRY {
+            return vec![buf];
+        }
+        let mut evicted = Vec::new();
+        while self.bytes.saturating_add(cap) > MEMORY_POOL_MAX_BYTES && !self.entries.is_empty() {
+            // Evict oldest returned buffer first.
+            let oldest = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let (old, _) = self.entries.swap_remove(oldest);
+            self.bytes = self.bytes.saturating_sub(old.capacity());
+            evicted.push(old);
+        }
+        if self.bytes.saturating_add(cap) <= MEMORY_POOL_MAX_BYTES {
+            self.bytes += cap;
+            self.entries.push((buf, now_ms));
+        } else {
+            evicted.push(buf);
+        }
+        evicted
+    }
+
+    fn trim(&mut self, now_ms: u64) -> Vec<Vec<u8>> {
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if now_ms.saturating_sub(self.entries[i].1) >= MEMORY_POOL_IDLE_MS {
+                let (old, _) = self.entries.swap_remove(i);
+                self.bytes = self.bytes.saturating_sub(old.capacity());
+                evicted.push(old);
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    }
+}
+
+static MEMORY_POOL: Mutex<MemoryPool> = Mutex::new(MemoryPool::new());
+
+/// Drops pooled mip staging buffers that have been idle for at least
+/// [`MEMORY_POOL_IDLE_MS`]. Called from `host::sweep()`.
+pub(crate) fn trim_memory_pool(now_ms: u64) {
+    let evicted = MEMORY_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim(now_ms);
+    drop(evicted);
+}
+
+/// A transient buffer's bytes, freed (or returned to [`MEMORY_POOL`]) with the
+/// last reference to them: the map's, and one per storage request that names
+/// memory in them, from the request's enqueue to its end ([`Hold`]).
 struct Memory {
     at: *mut u8,
     len: usize,
+    cap: usize,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -442,10 +527,24 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    /// `len` zeroed bytes.
-    fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+    /// `len` bytes of initialized staging memory, recycled from [`MEMORY_POOL`]
+    /// when a warm buffer of compatible capacity is available (avoiding OS zero
+    /// page faults under `g_tex_mip_lock`), else freshly zero-allocated.
+    fn pooled(len: usize) -> Arc<Memory> {
+        let mut buf = MEMORY_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(len)
+            .unwrap_or_else(|| vec![0u8; len].into_boxed_slice().into_vec());
+        // Guarantee all `cap` bytes are initialized so `Drop` can safely
+        // reconstruct a full-capacity `Vec<u8>` without reading uninit memory.
+        let cap = buf.capacity();
+        if buf.len() < cap {
+            buf.resize(cap, 0);
+        }
+        let mut buf = std::mem::ManuallyDrop::new(buf);
+        let at = buf.as_mut_ptr();
+        Arc::new(Memory { at, len, cap })
     }
 
     /// The bytes, to read.
@@ -454,15 +553,21 @@ impl Memory {
     /// Every byte has landed: no request writes them but one that brings
     /// bytes already landed again (said, [`OUTSIDE`]).
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's.
+        // SAFETY: `pooled`'s allocation (`len <= cap`), live while `self` is; the caller's.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        // SAFETY: `pooled` created a `Vec<u8>` with `len == cap` and transferred
+        // ownership via `ManuallyDrop`; reconstructed once here.
+        let buf = unsafe { Vec::from_raw_parts(self.at, self.cap, self.cap) };
+        let evicted = MEMORY_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(buf, crate::host::now_ms());
+        drop(evicted);
     }
 }
 
@@ -570,8 +675,9 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
 /// with the store's texture of its name if it has one (no read), else a
-/// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+/// texture of its own. Returns the newly created `Hosted` when it should be
+/// queued to [`made_ahead`] outside the `MIPS` lock.
+fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) -> Option<Arc<Hosted>> {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -582,6 +688,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
         None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
+    let ahead = if !found { hosted.clone() } else { None };
     if shape.is_none() {
         premise(PLACE, || {
             format!(
@@ -608,6 +715,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found_hashes,
         hashes: Hashes::new(),
     });
+    ahead
 }
 
 /// The levels of `r`'s description.
@@ -639,10 +747,14 @@ pub fn hand_out(range: &Range) -> u64 {
         loaded: None,
     };
     let mips = levels_of(&record);
-    with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
-        insert(m, record)
-    })
+    let (handle, ahead) = with_mips(|m| {
+        let ahead = open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        (insert(m, record), ahead)
+    });
+    if let Some(hosted) = ahead {
+        made_ahead(&hosted);
+    }
+    handle
 }
 
 /// `record` under a handle of its own: [`HANDLE`] (no record's) when every
@@ -692,15 +804,22 @@ fn free(m: &mut Mips, handle: u64) {
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
 pub fn set_levels(handle: u64, first: u32) {
-    with_mips(|m| {
+    let ahead = with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            return None;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        let ahead = open_change(&mut m.store, r, first, (first, before.max(first)));
+        // Skip pre-making for no-op level changes (`first == before`) which
+        // `complete()` discards without creating a texture.
+        (first != before).then_some(ahead).flatten()
     });
+    if let Some(hosted) = ahead {
+        made_ahead(&hosted);
+    }
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -734,10 +853,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     add(READS, 1);
     add(READ_BYTES, len);
     crate::perflog::note_mip_upload(1, len);
-    // Allocate and zero the staging buffer outside the global `MIPS` mutex so
+    // Acquire a warm staging buffer outside the global `MIPS` mutex so
     // large streaming bursts (36-162 MB) do not stall dstorage workers or
     // submission preparation while faulting/zeroing pages.
-    let memory = Memory::zeroed(len as usize);
+    let memory = Memory::pooled(len as usize);
     let at = memory.at;
     with_mips(|m| {
         let mut check = None;
@@ -1209,15 +1328,17 @@ fn make_early(hosted: Arc<Hosted>) {
 const EARLY_MOST: u64 = 2048;
 
 /// Bytes of textures made early and waiting for their drain, at most
-/// ([`made_ahead`]): 64 MiB on `Small` (`< 10 GiB`) cards, 192 MiB on `Mid`
-/// and `Large` (`>= 10 GiB`) cards so streaming bursts stay off the submit thread.
-const EARLY_BYTES_SMALL: u64 = 64 << 20;
-const EARLY_BYTES_MOST: u64 = 192 << 20;
+/// ([`made_ahead`]): tiered by VRAM budget so 250+ MiB zone-load bursts stay
+/// off the submit thread on 12 GB (`Mid`) and 16+ GB (`Large`) GPUs.
+const EARLY_BYTES_SMALL: u64 = 192 << 20;
+const EARLY_BYTES_MID: u64 = 320 << 20;
+const EARLY_BYTES_LARGE: u64 = 512 << 20;
 
 fn early_bytes_most() -> u64 {
     match crate::cardmem::vram_tier() {
         crate::cardmem::VramTier::Small => EARLY_BYTES_SMALL,
-        crate::cardmem::VramTier::Mid | crate::cardmem::VramTier::Large => EARLY_BYTES_MOST,
+        crate::cardmem::VramTier::Mid => EARLY_BYTES_MID,
+        crate::cardmem::VramTier::Large => EARLY_BYTES_LARGE,
     }
 }
 
@@ -2528,9 +2649,33 @@ pub(crate) fn packer_on() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_TEX_COMPACT").as_deref() == Ok("1"))
 }
 
+/// How many bytes the texture packer should compact this second given `free`
+/// bytes in streamed texture heaps and the latest VRAM `figures`.
+/// - Comfortably below target (`used + 512 MiB < target`): skip packing unless
+///   free heap space exceeds 512 MiB, in which case pack gently (`16 MiB/s`).
+/// - Approaching target (`used + 512 MiB >= target && used < target`):
+///   compact `32 MiB/s` while `free > 192 MiB`.
+/// - At or above target (`used >= target`): compact `64 MiB/s` while
+///   `free > 128 MiB`.
+fn packer_budget(free: u64, figures: Option<crate::cardmem::Figures>) -> u64 {
+    let Some(f) = figures else {
+        return if free > 192 << 20 { 64 << 20 } else { 0 };
+    };
+    let target = f.target();
+    if f.used >= target {
+        if free > 128 << 20 { 64 << 20 } else { 0 }
+    } else if f.used.saturating_add(512 << 20) >= target {
+        if free > 192 << 20 { 32 << 20 } else { 0 }
+    } else if free > 512 << 20 {
+        16 << 20
+    } else {
+        0
+    }
+}
+
 /// Starts the thread that packs the streamed textures' heaps ([`compact`])
-/// once a second while those heaps hold more than 192 MB free, 64 MB a
-/// second at most; once a run. Opt-in until measured on more cards:
+/// once a second when VRAM headroom and heap fragmentation warrant it
+/// ([`packer_budget`]); once a run. Opt-in until measured on more cards:
 /// `LARP_TEX_COMPACT=1`.
 pub(crate) fn packer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -2538,13 +2683,17 @@ pub(crate) fn packer() {
         if !packer_on() {
             return;
         }
-        tracing::info!("texture packer: on, pooled textures placed best fit (LARP_TEX_COMPACT=1)");
+        tracing::info!("texture packer: on, VRAM-gated, pooled textures placed best fit (LARP_TEX_COMPACT=1)");
         let spawned = std::thread::Builder::new().name("larp texture packer".into()).spawn(|| {
             let mut said = [0u64; 5];
             for second in 1u64.. {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                if crate::texheap::bytes().is_some_and(|[heaps, taken]| heaps.saturating_sub(taken) > 192 << 20) {
-                    compact(64 << 20);
+                if let Some([heaps, taken]) = crate::texheap::bytes() {
+                    let free = heaps.saturating_sub(taken);
+                    let budget = packer_budget(free, crate::cardmem::last_figures());
+                    if budget > 0 {
+                        compact(budget);
+                    }
                 }
                 // A line a minute while it moves.
                 let now = moves();
@@ -3636,7 +3785,7 @@ pub(crate) fn line(frames: f64) {
                 c[EARLY_ALREADY],
                 c[EARLY_UNHELD],
                 c[EARLY_HELD_BACK],
-                EARLY_BYTES_MOST >> 20,
+                early_bytes_most() >> 20,
                 c[EARLY_HELD_BYTES],
                 c[EARLY_FULL],
                 c[EARLY_NO_THREAD],
@@ -3705,5 +3854,66 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod round3_tests {
+    use super::*;
+
+    #[test]
+    fn packer_respects_vram_headroom_gate() {
+        // 11.1 GiB budget -> target ~10.4 GiB (~10,656 MiB).
+        let budget = 11_366 << 20;
+        let comfortable = crate::cardmem::Figures { budget, system: budget, used: 9_000 << 20 };
+        let near = crate::cardmem::Figures { budget, system: budget, used: 10_300 << 20 };
+        let over = crate::cardmem::Figures { budget, system: budget, used: 10_800 << 20 };
+
+        // Comfortably below target: silent up to 512 MiB free, gentle 16 MiB/s above 512 MiB.
+        assert_eq!(packer_budget(300 << 20, Some(comfortable)), 0);
+        assert_eq!(packer_budget(512 << 20, Some(comfortable)), 0);
+        assert_eq!(packer_budget(513 << 20, Some(comfortable)), 16 << 20);
+
+        // Within 512 MiB of target: 32 MiB/s once free > 192 MiB.
+        assert_eq!(packer_budget(192 << 20, Some(near)), 0);
+        assert_eq!(packer_budget(200 << 20, Some(near)), 32 << 20);
+
+        // At or above target: full 64 MiB/s once free > 128 MiB.
+        assert_eq!(packer_budget(128 << 20, Some(over)), 0);
+        assert_eq!(packer_budget(140 << 20, Some(over)), 64 << 20);
+
+        // No DXGI figures yet: legacy fallback (> 192 MiB -> 64 MiB/s).
+        assert_eq!(packer_budget(192 << 20, None), 0);
+        assert_eq!(packer_budget(200 << 20, None), 64 << 20);
+    }
+
+    #[test]
+    fn memory_pool_recycles_and_trims_under_cap() {
+        let mut pool = MemoryPool::new();
+        let a = vec![0u8; 2 << 20].into_boxed_slice().into_vec();
+        let b = vec![0u8; 4 << 20].into_boxed_slice().into_vec();
+        assert!(pool.put(a, 1_000).is_empty());
+        assert!(pool.put(b, 2_000).is_empty());
+        assert_eq!(pool.bytes, 6 << 20);
+
+        // Best-fit reuse avoids handing a 4 MiB buffer to a tiny 64 KiB read.
+        assert!(pool.take(64 << 10).is_none());
+        let reused = pool.take(1_500_000).expect("2 MiB buffer fits 1.5 MB");
+        assert_eq!(reused.capacity(), 2 << 20);
+        assert_eq!(pool.bytes, 4 << 20);
+        assert!(pool.put(reused, 6_000).is_empty());
+
+        // Idle trim drops only buffers idle >= MEMORY_POOL_IDLE_MS.
+        let evicted = pool.trim(2_000 + MEMORY_POOL_IDLE_MS);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].capacity(), 4 << 20);
+        assert_eq!(pool.bytes, 2 << 20);
+
+        // Pool enforces MEMORY_POOL_MAX_BYTES cap by evicting oldest buffers.
+        for i in 0..5u64 {
+            let big = vec![0u8; 32 << 20].into_boxed_slice().into_vec();
+            let _ = pool.put(big, 10_000 + i * 100);
+            assert!(pool.bytes <= MEMORY_POOL_MAX_BYTES);
+        }
     }
 }

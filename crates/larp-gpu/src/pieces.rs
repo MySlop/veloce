@@ -1137,6 +1137,7 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
 /// buffer at `vb` from `header` (`crate::rt`): counted when `vb` is a
 /// piece's and the header lies outside that piece (the format's header is
 /// shorter than the input reads).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn header(header: u64, vb: u64) {
     if !holds(vb, 1) {
         return;
@@ -1151,6 +1152,13 @@ pub(crate) fn header(header: u64, vb: u64) {
         add(HEADER_OUTSIDE, 1);
     }
 }
+
+/// Release builds skip the `pieces::STATE` lock for the diagnostics-only
+/// `HEADER_OUTSIDE` check so RT geometry parsing never stalls behind
+/// `pieces::make` heap/buffer creation.
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+pub(crate) fn header(_header: u64, _vb: u64) {}
 
 // ---- counts (diagnostics) ----
 
@@ -1189,6 +1197,7 @@ mod at {
     pub(super) const OURS: usize = 42; // by kind, 2
     pub(super) const ALIAS_NO_PIECE: usize = 44;
     pub(super) const ALIAS_PAST_END: usize = 45;
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(super) const HEADER_OUTSIDE: usize = 46;
     #[cfg(feature = "diagnostics")]
     pub(super) const VERTEX_CONSTANT: usize = 47;

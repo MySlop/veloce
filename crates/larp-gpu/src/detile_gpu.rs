@@ -49,22 +49,66 @@ static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 /// GPU-detile waves without destroying and recreating buffers mid-burst.
 const SCRATCH_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_IDLE_SCRATCH: usize = 4;
+const WARM_IDLE_SCRATCH: usize = 2;
+const SCRATCH_IDLE_MS: u64 = 5_000;
 struct Scratch<T> {
     buffer: T,
     used: AtomicU64,
+    last_used_ms: AtomicU64,
 }
 static SCRATCH: Mutex<Vec<Arc<Scratch<ID3D12Resource>>>> = Mutex::new(Vec::new());
+
+/// Releases peak-burst idle GPU-detile scratch arenas past [`WARM_IDLE_SCRATCH`]
+/// after [`SCRATCH_IDLE_MS`] of inactivity so `CardStreamScratch` returns tail
+/// heaps to WDDM between streaming waves.
+pub(crate) fn trim_idle(now_ms: u64) {
+    trim_idle_in(&SCRATCH, now_ms);
+}
+
+fn trim_idle_in<T>(scratch: &Mutex<Vec<Arc<Scratch<T>>>>, now_ms: u64) {
+    let mut dropped = Vec::new();
+    {
+        let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept_idle = 0usize;
+        let mut i = 0;
+        while i < pool.len() {
+            let a = &pool[i];
+            if Arc::strong_count(a) > 1 {
+                i += 1;
+                continue;
+            }
+            let age = now_ms.saturating_sub(a.last_used_ms.load(Ordering::Relaxed));
+            if kept_idle < WARM_IDLE_SCRATCH || age < SCRATCH_IDLE_MS {
+                kept_idle += 1;
+                i += 1;
+            } else {
+                dropped.push(pool.swap_remove(i));
+            }
+        }
+    }
+    drop(dropped);
+}
 
 fn output_buffer(
     bytes: u64,
     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, u64, Option<Arc<Scratch<ID3D12Resource>>>)> {
-    output_buffer_in(&SCRATCH, bytes, make)
+    output_buffer_in_at(&SCRATCH, bytes, crate::host::now_ms(), make)
 }
 
+#[cfg(test)]
 fn output_buffer_in<T: Clone>(
     scratch: &Mutex<Vec<Arc<Scratch<T>>>>,
     bytes: u64,
+    make: impl FnOnce(u64) -> Option<T>,
+) -> Option<(T, u64, Option<Arc<Scratch<T>>>)> {
+    output_buffer_in_at(scratch, bytes, 0, make)
+}
+
+fn output_buffer_in_at<T: Clone>(
+    scratch: &Mutex<Vec<Arc<Scratch<T>>>>,
+    bytes: u64,
+    now_ms: u64,
     make: impl FnOnce(u64) -> Option<T>,
 ) -> Option<(T, u64, Option<Arc<Scratch<T>>>)> {
     let len = bytes.checked_next_multiple_of(512)?;
@@ -77,6 +121,7 @@ fn output_buffer_in<T: Clone>(
         let at = arena.used.load(Ordering::Relaxed);
         if at + len <= SCRATCH_BYTES {
             arena.used.store(at + len, Ordering::Relaxed);
+            arena.last_used_ms.store(now_ms, Ordering::Relaxed);
             let result = (arena.buffer.clone(), at, Some(arena.clone()));
             let mut kept_idle = 0usize;
             pool.retain(|a| {
@@ -94,6 +139,7 @@ fn output_buffer_in<T: Clone>(
     if let Some(arena) = pool.iter().find(|a| Arc::strong_count(a) == 1) {
         let chosen = arena.clone();
         chosen.used.store(len, Ordering::Relaxed);
+        chosen.last_used_ms.store(now_ms, Ordering::Relaxed);
         let result = (chosen.buffer.clone(), 0, Some(chosen.clone()));
         let mut kept_idle = 0usize;
         pool.retain(|a| {
@@ -111,6 +157,7 @@ fn output_buffer_in<T: Clone>(
     let arena = Arc::new(Scratch {
         buffer,
         used: AtomicU64::new(len),
+        last_used_ms: AtomicU64::new(now_ms),
     });
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(arena.clone());
@@ -809,5 +856,31 @@ mod tests {
                 messages.ClearStoredMessages();
             }
         }
+    }
+
+    #[test]
+    fn trim_idle_drops_stale_excess_scratch_arenas() {
+        let scratch: Mutex<Vec<Arc<Scratch<usize>>>> = Mutex::new(Vec::new());
+        let mut next = 0usize;
+        let mut make = |_| {
+            next += 1;
+            Some(next)
+        };
+        // Hold 4 concurrent arenas at t=1_000, then release them all.
+        let mut holds = Vec::new();
+        for _ in 0..4 {
+            let (_, _, h) = output_buffer_in_at(&scratch, SCRATCH_BYTES, 1_000, &mut make).unwrap();
+            holds.push(h);
+        }
+        assert_eq!(scratch.lock().unwrap().len(), 4);
+        drop(holds);
+
+        // Before idle timeout: all 4 remain pooled.
+        trim_idle_in(&scratch, 1_000 + SCRATCH_IDLE_MS - 1);
+        assert_eq!(scratch.lock().unwrap().len(), 4);
+
+        // Past idle timeout: shrinks down to WARM_IDLE_SCRATCH (2).
+        trim_idle_in(&scratch, 1_000 + SCRATCH_IDLE_MS);
+        assert_eq!(scratch.lock().unwrap().len(), WARM_IDLE_SCRATCH);
     }
 }

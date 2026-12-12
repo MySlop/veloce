@@ -1797,6 +1797,11 @@ pub(crate) fn making_now() -> u64 {
     BUSY.load(Ordering::Relaxed) + HERE_NOW.load(Ordering::Relaxed)
 }
 
+/// Graphics pipelines currently kept resident for draw calls.
+pub(crate) fn resident_graphics() -> u64 {
+    KEPT_FOR_DRAWS.load(Ordering::Relaxed)
+}
+
 /// What all of a frame's waits past its budget may take ([`wait_lasting`]).
 const LASTING_FRAME: Duration = Duration::from_secs(4);
 

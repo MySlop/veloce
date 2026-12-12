@@ -192,6 +192,7 @@ fn ahead_covers(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
 /// so later ranges covered by the union of earlier asks in the same batch do
 /// not trigger redundant kernel calls. Returns the raw `(first, last)` page
 /// pairs passed to `ask` for `calls::covering` diagnostics.
+#[cfg(test)]
 fn ask_once_uncovered(
     ahead: &mut Vec<(usize, usize)>,
     ranges: &[(usize, usize)],
@@ -273,34 +274,63 @@ pub(crate) fn ask_ahead_done() {
 /// ([`wrote`]) or end the asking ([`ask_once_end`]).
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = larp_tracy::zone!("write watch: one asking");
-    ask_once_end();
-    ask_ahead(ranges);
+    // Filter out known views once under a single `GUARDS` lock BEFORE acquiring
+    // `JOURNAL` (keeping `GUARDS` and `JOURNAL` completely unnested and avoiding
+    // both the double `JOURNAL` write lock and per-range `GUARDS` lock churn).
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1)
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if !pieces.is_empty() {
+        let g = guards();
+        let before = pieces.len();
+        pieces.retain(|p| !known_view(&g, p.0));
+        for _ in pieces.len()..before {
+            crate::vmcalls::spared();
+        }
+    }
     let mut j = journal_write();
     let j = &mut *j;
-    if j.ahead.is_empty() {
-        // `ask_ahead` asked nothing (fewer than two ranges).
-        j.asked += 1;
-        j.ahead_asked = j.asked;
-    }
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (one run: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
-    let mut ahead = std::mem::take(&mut j.ahead);
-    let added = ask_once_uncovered(
-        &mut ahead,
-        ranges,
-        |first| {
-            if known_view(&guards(), first) {
-                crate::vmcalls::spared();
-                true
-            } else {
-                false
+    j.kept = false;
+    KEPT.store(false, Ordering::Release);
+    j.ahead.clear();
+    j.asked += 1;
+    j.ahead_asked = j.asked;
+    if pieces.len() >= 2 {
+        pieces.sort_unstable();
+        let mut i = 0;
+        while i < pieces.len() {
+            let first = pieces[i].0;
+            let mut last = pieces[i].1;
+            let mut k = i + 1;
+            while k < pieces.len()
+                && pieces[k].0 <= last + AHEAD_GAP
+                && last.max(pieces[k].1) - first <= AHEAD_MAX
+            {
+                last = last.max(pieces[k].1);
+                k += 1;
             }
-        },
-        |first, last| ask_kernel(j, first, last),
-    );
+            ask_run(j, &pieces[i..k]);
+            i = k;
+        }
+        #[cfg(feature = "diagnostics")]
+        calls::covering(&j.ahead, ranges);
+        normalize_ahead(&mut j.ahead);
+    }
+    // `ask_run` leaves isolated singletons or failed clusters uncovered: ask
+    // each uncovered non-view page range once here.
+    let mut ahead = std::mem::take(&mut j.ahead);
+    let mut added = Vec::new();
+    for &(first, last) in &pieces {
+        if ahead_covers(&ahead, first, last) {
+            continue;
+        }
+        if ask_kernel(j, first, last) {
+            added.push((first, last));
+            insert_ahead_run(&mut ahead, first, last);
+        }
+    }
     j.ahead = ahead;
     #[cfg(feature = "diagnostics")]
     if !added.is_empty() {

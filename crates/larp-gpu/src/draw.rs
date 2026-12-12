@@ -520,6 +520,12 @@ pub(crate) struct State {
     /// [`crate::rt::heap_structures`] already synced and kept all view-heap
     /// top-level structures on the current host list.
     rt_heap_ok: (u64, u64),
+    /// Per-list accumulated counters flushed once on `Close`/`clear`/`Drop` to
+    /// eliminate cross-core atomic cache-line bouncing across recording threads.
+    draws_local: u64,
+    dispatches_local: u64,
+    constants_in_place_local: u64,
+    rec_ns_local: u64,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -838,6 +844,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.flush_counters();
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -845,6 +852,27 @@ impl Drop for State {
 }
 
 impl State {
+    /// Flushes per-list draw/dispatch/constants/recording counters to their
+    /// global atomics in one batch (called on `list::close`, `State::clear`,
+    /// and `Drop`).
+    pub(crate) fn flush_counters(&mut self) {
+        if self.draws_local != 0 {
+            DRAWN.fetch_add(std::mem::take(&mut self.draws_local), Ordering::Relaxed);
+        }
+        if self.dispatches_local != 0 {
+            DISPATCHED.fetch_add(std::mem::take(&mut self.dispatches_local), Ordering::Relaxed);
+        }
+        if self.constants_in_place_local != 0 {
+            crate::host::CONSTANTS_IN_PLACE
+                .fetch_add(std::mem::take(&mut self.constants_in_place_local), Ordering::Relaxed);
+        }
+        if self.rec_ns_local != 0 {
+            let us = std::mem::take(&mut self.rec_ns_local) / 1_000;
+            if us != 0 {
+                crate::perflog::note_rec_us(us);
+            }
+        }
+    }
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
@@ -1555,6 +1583,7 @@ fn table_constants(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
+    constants_in_place: &mut u64,
     address: u64,
     size: u32,
 ) -> Option<Constants> {
@@ -1571,7 +1600,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+            *constants_in_place += 1;
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
             return Some(Constants::InHeap(units));
@@ -2178,9 +2207,7 @@ fn view_bias(
         return (address & 15) as u32;
     }
     find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
+        ((s.gpu(address) - s.buffer_gpu()) & 15) as u32
     })
 }
 
@@ -2602,6 +2629,7 @@ impl State {
     /// `held`, the state's place in the order of lists and the root slots'
     /// copies, goes after the slots).
     pub(crate) fn clear(&mut self) {
+        self.flush_counters();
         use crate::host::Reuse;
         let State {
             hud_radar_group,
@@ -2662,6 +2690,10 @@ impl State {
             input_copies,
             recycled_clean,
             rt_heap_ok,
+            draws_local,
+            dispatches_local,
+            constants_in_place_local,
+            rec_ns_local,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2734,6 +2766,10 @@ impl State {
         input_copies.reuse();
         *recycled_clean = false;
         *rt_heap_ok = (0, 0);
+        *draws_local = 0;
+        *dispatches_local = 0;
+        *constants_in_place_local = 0;
+        *rec_ns_local = 0;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3991,9 +4027,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = s.gpu(*a) - s.buffer_gpu();
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`larp_shader::emit::USER_VIEW_BIAS`).
@@ -4072,9 +4106,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::copystat::ROOT_WINDOW_REACH.note(s.window(), size, left);
             refresh_root_srv(list, &s, address, size, left);
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            let gpu = s.gpu(address);
+            (gpu, gpu - s.buffer_gpu())
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -4552,6 +4585,14 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+        self.dispatch_inner(list, x, y, z, threads);
+        if let Some(t0) = t0 {
+            self.rec_ns_local = self.rec_ns_local.saturating_add(t0.elapsed().as_nanos() as u64);
+        }
+    }
+
+    fn dispatch_inner(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             record_dropped();
             #[cfg(feature = "diagnostics")]
@@ -4628,7 +4669,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.dispatches_local += 1;
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -4773,10 +4814,8 @@ impl State {
         // A host copy at a title address: its buffer and the address's
         // offset there.
         let copy_at = |s: &crate::shadow::Shadow, address: u64| -> (ID3D12Resource, u64, String, u64) {
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let what = format!("copy {} {}", s.id(), s.placement());
-            (s.buffer.clone(), s.gpu(address) - base, what, s.left(address))
+            (s.buffer.clone(), s.gpu(address) - s.buffer_gpu(), what, s.left(address))
         };
         // A buffer view's host bytes: the copy the slot's making finds.
         let buffer_view = |view: &View| -> Option<(u64, u64, Host)> {
@@ -5412,6 +5451,14 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+        self.dispatch_mesh_inner(list, x);
+        if let Some(t0) = t0 {
+            self.rec_ns_local = self.rec_ns_local.saturating_add(t0.elapsed().as_nanos() as u64);
+        }
+    }
+
+    fn dispatch_mesh_inner(&mut self, list: &HostList, x: u32) {
         if self.masked_out() {
             return;
         }
@@ -5451,7 +5498,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    self.draws_local += 1;
                     true
                 }
                 Err(_) => false,
@@ -6126,13 +6173,14 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let staged = title(k).map(|_| crate::descriptor::staged_record(handle(k)));
+                let entry = match staged.as_ref().and_then(|r| r.as_ref()).and_then(|r| bytes_word_of(list, host, r)) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        self.list_entry_with_record(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept, staged)?
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -6486,6 +6534,23 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
+        self.list_entry_with_record(list, title, host, heap_key, staged_here, handle, kind, read, kept, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_entry_with_record(
+        &mut self,
+        list: &HostList,
+        title: Option<u32>,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        staged_here: bool,
+        handle: u64,
+        kind: ResourceType,
+        read: bool,
+        kept: Option<(Own, u32)>,
+        preloaded_record: Option<Option<crate::descriptor::Record>>,
+    ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -6513,7 +6578,10 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
+        let record = match preloaded_record {
+            Some(r) => r,
+            None => crate::descriptor::staged_record(handle),
+        };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -6645,7 +6713,7 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, &mut self.constants_in_place_local, address, size) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
@@ -6911,6 +6979,21 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+        self.draw_inner(list, vertices, instances, first, first_instance);
+        if let Some(t0) = t0 {
+            self.rec_ns_local = self.rec_ns_local.saturating_add(t0.elapsed().as_nanos() as u64);
+        }
+    }
+
+    fn draw_inner(
+        &mut self,
+        list: &HostList,
+        vertices: u32,
+        instances: u32,
+        first: u32,
+        first_instance: u32,
+    ) {
         if self.masked_out() {
             return;
         }
@@ -6973,7 +7056,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.draws_local += 1;
         }
         self.queried(list, ran);
         if !ran {
@@ -7225,6 +7308,22 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+        self.draw_indexed_inner(list, indices, instances, first, base, first_instance);
+        if let Some(t0) = t0 {
+            self.rec_ns_local = self.rec_ns_local.saturating_add(t0.elapsed().as_nanos() as u64);
+        }
+    }
+
+    fn draw_indexed_inner(
+        &mut self,
+        list: &HostList,
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: i32,
+        first_instance: u32,
+    ) {
         if self.masked_out() {
             return;
         }
@@ -7271,7 +7370,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.draws_local += 1;
         }
         self.queried(list, ran);
         if !ran {
@@ -7293,6 +7392,21 @@ impl State {
     /// and no occlusion-query update), or [`Prepare::Dropped`] if it cannot
     /// run on the host.
     pub(crate) fn execute_indirect(
+        &mut self,
+        list: &HostList,
+        spec: (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> Prepare {
+        let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+        let res = self.execute_indirect_inner(list, spec, arguments, count);
+        if let Some(t0) = t0 {
+            self.rec_ns_local = self.rec_ns_local.saturating_add(t0.elapsed().as_nanos() as u64);
+        }
+        res
+    }
+
+    fn execute_indirect_inner(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
@@ -7534,9 +7648,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.dispatches_local += 1;
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.draws_local += 1;
         }
         Prepare::Ready
     }
@@ -7738,9 +7852,14 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+    bytes_word_of(list, host, &r)
+}
+
+fn bytes_word_of(list: &HostList, host: &crate::descriptor::host::HostHeap, r: &crate::descriptor::Record) -> Option<u32> {
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
@@ -9251,6 +9370,28 @@ fn indirect_root_heading_does_not_invent_a_grid() {
         dropped_root_heading(Some([2, 0, 1])),
         "  its roots (2x0x1):"
     );
+}
+
+#[test]
+fn flush_counters_adds_local_totals_once() {
+    let before_draws = DRAWN.load(Ordering::Relaxed);
+    let before_disp = DISPATCHED.load(Ordering::Relaxed);
+    let before_cip = crate::host::CONSTANTS_IN_PLACE.load(Ordering::Relaxed);
+    let mut state = State::default();
+    state.draws_local = 7;
+    state.dispatches_local = 3;
+    state.constants_in_place_local = 11;
+    state.flush_counters();
+    assert_eq!(state.draws_local, 0);
+    assert_eq!(state.dispatches_local, 0);
+    assert_eq!(state.constants_in_place_local, 0);
+    assert!(DRAWN.load(Ordering::Relaxed) >= before_draws + 7);
+    assert!(DISPATCHED.load(Ordering::Relaxed) >= before_disp + 3);
+    assert!(crate::host::CONSTANTS_IN_PLACE.load(Ordering::Relaxed) >= before_cip + 11);
+    // Second flush is a strict no-op.
+    let mid_draws = DRAWN.load(Ordering::Relaxed);
+    state.flush_counters();
+    assert_eq!(DRAWN.load(Ordering::Relaxed), mid_draws);
 }
 
 #[cfg(all(test, feature = "diagnostics"))]

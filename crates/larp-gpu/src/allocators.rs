@@ -39,10 +39,15 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D
 /// Maximum reset allocators kept idle per thread and kind so peak-frame bursts
 /// return excess retained driver command-buffer VRAM back to WDDM.
 const MAX_IDLE_ALLOCATORS: usize = 6;
+/// Warm reset allocators retained indefinitely per thread and kind; idle
+/// allocators beyond this count that sit unused for [`IDLE_TRIM_MS`] are
+/// dropped in [`trim_idle`] so high-water pushbuffer VRAM decays after spikes.
+const WARM_IDLE_ALLOCATORS: usize = 2;
+const IDLE_TRIM_MS: u64 = 30_000;
 
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
-    by_kind: Mutex<[Vec<T>; 2]>,
+    by_kind: Mutex<[Vec<(T, u64)>; 2]>,
 }
 
 impl<T> Home<T> {
@@ -50,23 +55,56 @@ impl<T> Home<T> {
         Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
     }
 
-    fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
+    fn push_at(&self, kind: usize, item: T, now_ms: u64, free_count: &AtomicUsize) {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
         if by_kind[kind].len() >= MAX_IDLE_ALLOCATORS {
             drop(by_kind);
             drop(item);
             return;
         }
-        by_kind[kind].push(item);
+        by_kind[kind].push((item, now_ms));
         free_count.fetch_add(1, Relaxed);
     }
 
+    #[cfg(test)]
+    fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
+        self.push_at(kind, item, 0, free_count);
+    }
+
     fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
-        let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+        let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop().map(|(v, _)| v);
         if item.is_some() {
             free_count.fetch_sub(1, Relaxed);
         }
         item
+    }
+
+    fn trim_idle(&self, now_ms: u64, free_count: &AtomicUsize) -> Vec<T> {
+        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dropped = Vec::new();
+        for q in &mut *by_kind {
+            if q.len() <= WARM_IDLE_ALLOCATORS {
+                continue;
+            }
+            // LIFO order: the hottest `WARM_IDLE_ALLOCATORS` items sit at the tail;
+            // only evict older excess entries from the cold prefix.
+            let cold_len = q.len() - WARM_IDLE_ALLOCATORS;
+            let mut i = 0;
+            let mut cold_left = cold_len;
+            while i < cold_left {
+                if now_ms.saturating_sub(q[i].1) >= IDLE_TRIM_MS {
+                    let (item, _) = q.remove(i);
+                    dropped.push(item);
+                    cold_left -= 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        if !dropped.is_empty() {
+            free_count.fetch_sub(dropped.len(), Relaxed);
+        }
+        dropped
     }
 
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
@@ -74,10 +112,47 @@ impl<T> Home<T> {
         let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
         for q in &mut *by_kind {
             free_count.fetch_sub(q.len(), Relaxed);
-            drained.append(q);
+            drained.extend(q.drain(..).map(|(v, _)| v));
         }
         drained
     }
+}
+
+/// Registry of all live thread-local [`Home`] pools so [`trim_idle`] can prune
+/// stale excess command allocators once a second from `host::sweep()`.
+static HOMES: Mutex<Vec<Weak<Home<Arc<Pooled>>>>> = Mutex::new(Vec::new());
+
+fn register_home(home: &Arc<Home<Arc<Pooled>>>) {
+    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    homes.retain(|w| w.strong_count() > 0);
+    homes.push(Arc::downgrade(home));
+}
+
+/// Drops idle reset command allocators past [`WARM_IDLE_ALLOCATORS`] per thread
+/// and kind that have been unused for at least [`IDLE_TRIM_MS`].
+pub(crate) fn trim_idle(now_ms: u64) {
+    let live: Vec<Arc<Home<Arc<Pooled>>>> = {
+        let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(homes.len());
+        homes.retain(|w| match w.upgrade() {
+            Some(h) => {
+                out.push(h);
+                true
+            }
+            None => false,
+        });
+        out
+    };
+    let mut dropped = Vec::new();
+    for home in live {
+        dropped.extend(home.trim_idle(now_ms, &FREE_COUNT));
+    }
+    drop(dropped);
+}
+
+/// Snapshot of `(alive, reset_and_free)` command allocators for telemetry.
+pub(crate) fn counts_snapshot() -> (u64, usize) {
+    (COUNTS[ALIVE].load(Relaxed), FREE_COUNT.load(Relaxed))
 }
 
 /// Reset allocators currently held across all threads' [`Home`] pools.
@@ -167,7 +242,7 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    home.push(kind, pooled, &FREE_COUNT);
+    home.push_at(kind, pooled, crate::host::now_ms(), &FREE_COUNT);
 }
 
 /// A thread's allocators for the frame, by kind, and its affine free pool.
@@ -296,7 +371,14 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
+                    let home = taken
+                        .home
+                        .get_or_insert_with(|| {
+                            let h = Arc::new(Home::new());
+                            register_home(&h);
+                            h
+                        })
+                        .clone();
                     let p = take(kind, true, Some(&home))?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
@@ -452,5 +534,31 @@ mod idle_cap_tests {
         }
         assert_eq!(popped.len(), MAX_IDLE_ALLOCATORS);
         assert_eq!(free.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn idle_trim_drops_stale_excess_allocators() {
+        let home: Home<usize> = Home::new();
+        let free = AtomicUsize::new(0);
+        // Push 5 allocators: oldest 2 at t=1_000, one at t=25_000, two hot at t=35_000.
+        home.push_at(DIRECT, 1, 1_000, &free);
+        home.push_at(DIRECT, 2, 1_500, &free);
+        home.push_at(DIRECT, 3, 25_000, &free);
+        home.push_at(DIRECT, 4, 35_000, &free);
+        home.push_at(DIRECT, 5, 36_000, &free);
+        assert_eq!(free.load(Relaxed), 5);
+
+        // At t = 32_000: entries 1 & 2 are >= 30s old and outside the warm tail (4, 5).
+        let dropped = home.trim_idle(32_000, &free);
+        assert_eq!(dropped, vec![1, 2]);
+        assert_eq!(free.load(Relaxed), 3);
+
+        // At t = 100_000: entry 3 ages out, but the 2 warm tail entries (4, 5) stay.
+        let dropped2 = home.trim_idle(100_000, &free);
+        assert_eq!(dropped2, vec![3]);
+        assert_eq!(free.load(Relaxed), 2);
+        assert_eq!(home.pop(DIRECT, &free), Some(5));
+        assert_eq!(home.pop(DIRECT, &free), Some(4));
+        assert_eq!(home.pop(DIRECT, &free), None);
     }
 }

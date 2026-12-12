@@ -682,7 +682,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
+        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         return;
     }
     let frame = crate::frame::current();
@@ -728,6 +730,11 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Graphics pipelines currently kept resident for draw calls.
+pub(crate) fn resident_graphics() -> u64 {
+    make::resident_graphics()
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the
@@ -1607,12 +1614,13 @@ mod stream_tests {
         let state = "depth true write 1 func 4; cull 3; blend false";
         let n_hashes = 4_000usize;
 
+        let places = super::samplers::Places::none();
         let t4 = Instant::now();
         let mut old_hash_acc = 0usize;
         for _ in 0..n_hashes {
             let v = black_box(&vs).to_vec();
             let p = black_box(&ps).to_vec();
-            let name = blobs::name("graphics", &root_blob, &[&v, &p], state);
+            let name = blobs::name("graphics", &root_blob, &places, &[&v, &p], state);
             old_hash_acc += name.len();
         }
         let old_hash = t4.elapsed();
@@ -1620,7 +1628,7 @@ mod stream_tests {
         let t5 = Instant::now();
         let mut new_hash_acc = 0usize;
         for _ in 0..n_hashes {
-            let name = blobs::name("graphics", &root_blob, &[black_box(&vs), black_box(&ps)], state);
+            let name = blobs::name("graphics", &root_blob, &places, &[black_box(&vs), black_box(&ps)], state);
             new_hash_acc += name.len();
         }
         let new_hash = t5.elapsed();
@@ -1644,5 +1652,17 @@ mod stream_tests {
             new_hash.as_secs_f64() * 1e3,
             old_hash.as_secs_f64() / new_hash.as_secs_f64()
         );
+    }
+
+    #[test]
+    fn bound_fast_path_marks_once() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let mark = || {
+            flag.load(std::sync::atomic::Ordering::Relaxed)
+                || flag.swap(true, std::sync::atomic::Ordering::Relaxed)
+        };
+        assert!(!mark(), "first bind reports not previously bound");
+        assert!(mark(), "subsequent binds hit read-only fast path");
+        assert!(mark(), "stays true without mutating cacheline");
     }
 }

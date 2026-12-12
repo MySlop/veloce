@@ -2728,6 +2728,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     map.set_u32(c"DLSSG.DynamicResolution", 0);
     map.set_u32(c"DLSSG.UserInterfaceRecompositionEnabled", 0);
     map.set_u32(c"DLSSG.LiteCandidateBlendingEnabled", 0);
+    map.set_i32(c"FreeMemOnReleaseFeature", 1);
     crate::mfg::try_unlock_loaded_providers();
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.

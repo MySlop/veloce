@@ -816,7 +816,7 @@ mod tests {
                 .and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid()))
                 .expect("the device's adapter");
             let mut raw = std::ptr::null_mut();
-            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, &mut raw).ok().expect("the allocator");
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, 0, &mut raw).ok().expect("the allocator");
             let allocator = Allocator(raw);
             let heaps = || {
                 let (mut count, mut bytes) = (0u64, 0u64);

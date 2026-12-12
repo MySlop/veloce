@@ -1161,8 +1161,9 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission may still read it; COM Release / D3D12MA free
+        // runs off `relay_worker` via the bounded background reaper.
+        crate::host::retire_release(bytes as usize, texture);
     }
 }
 

@@ -764,8 +764,11 @@ pub(crate) fn send(host: &crate::host::Host) {
         host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
+    // Release asynchronously on the background reaper to avoid stalling `relay_worker`
+    // on `heaps::POOLS` / D3D12 resource destruction.
     if !back.is_empty() || !ended.is_empty() {
-        crate::host::retire((ended, back));
+        let bytes = back.len() * (64 << 10);
+        crate::host::retire_release(bytes, (ended, back));
     }
 }
 

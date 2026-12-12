@@ -140,18 +140,37 @@ struct Prefix {
     by_copy: Vec<(usize, usize, usize)>,
     read: Vec<(usize, usize)>,
     non_carded_refreshes: Vec<usize>,
+    /// Set when raw ranges were appended without re-sorting/merging yet;
+    /// [`Self::normalize`] merges lazily only when a cut check runs.
+    dirty: bool,
 }
 
 impl Prefix {
     fn take(&mut self, s: &Summary) {
-        super::join_ranges(&mut self.written, s.writes.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut self.by_copy, s.writes.iter().copied());
-        super::join_ranges(&mut self.read, s.reads.iter().map(|&(_, a, b, _)| (a, b)));
+        if !s.writes.is_empty() {
+            self.written.extend(s.writes.iter().map(|&(_, a, b)| (a, b)));
+            self.by_copy.extend(s.writes.iter().copied());
+            self.dirty = true;
+        }
+        if !s.reads.is_empty() {
+            self.read.extend(s.reads.iter().map(|&(_, a, b, _)| (a, b)));
+            self.dirty = true;
+        }
         for &copy in &s.non_carded_refreshes {
             if !self.non_carded_refreshes.contains(&copy) {
                 self.non_carded_refreshes.push(copy);
             }
         }
+    }
+
+    fn normalize(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        super::join_ranges(&mut self.written, std::iter::empty());
+        super::join_copy_ranges(&mut self.by_copy, std::iter::empty());
+        super::join_ranges(&mut self.read, std::iter::empty());
+        self.dirty = false;
     }
 }
 
@@ -246,6 +265,7 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
         if t >= targets.len() || weight < targets[t] {
             continue;
         }
+        prefix.normalize();
         if is_cut_safe(&prefix, &sums[j..]) {
             bounds.push(j);
             while t < targets.len() && weight >= targets[t] {
@@ -396,9 +416,11 @@ mod tests {
 
         let mut p1 = super::Prefix::default();
         p1.take(&sums[0]);
+        p1.normalize();
         assert!(!super::is_cut_safe(&p1, &sums[1..]));
 
         p1.take(&sums[1]);
+        p1.normalize();
         assert!(!super::is_cut_safe(&p1, &sums[2..]));
         assert_eq!(plan_bounds(&sums), vec![0, 3]);
 

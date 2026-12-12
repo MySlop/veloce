@@ -60,6 +60,9 @@ pub(crate) struct Shadow {
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
     data: *mut u8,
     gpu: u64,
+    /// Cached `buffer.GetGPUVirtualAddress()` so bind paths avoid virtual COM
+    /// calls on every root SRV / UAV / view-bias lookup.
+    buffer_gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
@@ -2212,6 +2215,12 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
+    /// Cached base GPU virtual address of [`Self::buffer`].
+    #[inline]
+    pub(crate) fn buffer_gpu(&self) -> u64 {
+        self.buffer_gpu
+    }
+
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)
@@ -2400,6 +2409,9 @@ impl Shadow {
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
+        // SAFETY: `buffer` is a live D3D12 buffer resource whose base GPU VA is
+        // immutable for its entire lifetime.
+        let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
@@ -2407,6 +2419,7 @@ impl Shadow {
             host_shape: std::sync::OnceLock::new(),
             data,
             gpu,
+            buffer_gpu,
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),

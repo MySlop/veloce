@@ -63,7 +63,24 @@ const MINUTE_INTERVAL_SECS: u64 = 60;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Number of `prep` substage timers tracked per frame.
+pub(crate) const PREP_ASK: usize = 0;
+pub(crate) const PREP_STEP: usize = 1;
+pub(crate) const PREP_MIP: usize = 2;
+pub(crate) const PREP_SEND: usize = 3;
+pub(crate) const PREP_SPARSE: usize = 4;
+pub(crate) const PREP_CARD: usize = 5;
+const PREP_STAGE_COUNT: usize = 6;
+
 static PREP_US: AtomicU64 = AtomicU64::new(0);
+static PREP_STAGE_US: [AtomicU64; PREP_STAGE_COUNT] = [const { AtomicU64::new(0) }; PREP_STAGE_COUNT];
+static EXEC_US: AtomicU64 = AtomicU64::new(0);
+static REC_US: AtomicU64 = AtomicU64::new(0);
+static RT_US: AtomicU64 = AtomicU64::new(0);
+static RT_MAX_US: AtomicU64 = AtomicU64::new(0);
+static RT_PRE_US: AtomicU64 = AtomicU64::new(0);
+static ALLOC_US: AtomicU64 = AtomicU64::new(0);
+static HEAPS_MADE: AtomicU64 = AtomicU64::new(0);
 static WAIT_US: [AtomicU64; WAIT_BUCKETS] = [const { AtomicU64::new(0) }; WAIT_BUCKETS];
 static COPY_NS: AtomicU64 = AtomicU64::new(0);
 static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -84,9 +101,60 @@ static VRAM_SHARED: AtomicU64 = AtomicU64::new(0);
 static DROPPED_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
+pub(crate) fn is_enabled() -> bool {
+    ENABLED.load(Relaxed)
+}
+
+#[inline]
 pub(crate) fn note_prep_us(us: u64) {
     if ENABLED.load(Relaxed) {
         PREP_US.fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_prep_stage_us(stage: usize, us: u64) {
+    if ENABLED.load(Relaxed) && stage < PREP_STAGE_COUNT {
+        PREP_STAGE_US[stage].fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_exec_us(us: u64) {
+    if ENABLED.load(Relaxed) {
+        EXEC_US.fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_rec_us(us: u64) {
+    if ENABLED.load(Relaxed) {
+        REC_US.fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_rt_us(us: u64) {
+    if ENABLED.load(Relaxed) {
+        RT_US.fetch_add(us, Relaxed);
+        RT_MAX_US.fetch_max(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_rt_pre_us(us: u64) {
+    if ENABLED.load(Relaxed) {
+        RT_PRE_US.fetch_add(us, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn note_alloc_us(us: u64, heaps: u64) {
+    if ENABLED.load(Relaxed) {
+        ALLOC_US.fetch_add(us, Relaxed);
+        if heaps > 0 {
+            HEAPS_MADE.fetch_add(heaps, Relaxed);
+        }
     }
 }
 
@@ -388,9 +456,11 @@ enum Tag {
     MipUpload = 6,
     CpuPrep = 7,
     TitleCpu = 8,
+    DrawRecord = 9,
+    HeapAlloc = 10,
 }
 
-const TAG_COUNT: usize = 9;
+const TAG_COUNT: usize = 11;
 const ALL_TAGS: [Tag; TAG_COUNT] = [
     Tag::VramSpill,
     Tag::PipelineCompile,
@@ -401,6 +471,8 @@ const ALL_TAGS: [Tag; TAG_COUNT] = [
     Tag::MipUpload,
     Tag::CpuPrep,
     Tag::TitleCpu,
+    Tag::DrawRecord,
+    Tag::HeapAlloc,
 ];
 
 impl Tag {
@@ -415,6 +487,8 @@ impl Tag {
             Tag::MipUpload => "mip_upload",
             Tag::CpuPrep => "cpu_prep",
             Tag::TitleCpu => "title_cpu",
+            Tag::DrawRecord => "draw_record",
+            Tag::HeapAlloc => "heap_alloc",
         }
     }
 }
@@ -457,6 +531,14 @@ fn dominant_wait_reason(waits: &[u64; WAIT_BUCKETS]) -> (&'static str, u64) {
 #[derive(Clone, Copy, Default)]
 struct CounterSnapshot {
     prep_us: u64,
+    prep_stage_us: [u64; PREP_STAGE_COUNT],
+    exec_us: u64,
+    rec_us: u64,
+    rt_us: u64,
+    rt_max_us: u64,
+    rt_pre_us: u64,
+    alloc_us: u64,
+    heaps_made: u64,
     wait_us: [u64; WAIT_BUCKETS],
     copy_ns: u64,
     copy_bytes: u64,
@@ -470,14 +552,26 @@ struct CounterSnapshot {
     mip_bytes: u64,
     rt_builds: u64,
     rt_rehydrates: u64,
+    rt_updates: u64,
+    rt_tops: u64,
+    rt_pre_hits: u64,
+    rt_pre_misses: u64,
     pager_refused: u64,
 }
 
 impl CounterSnapshot {
     fn read_now() -> Self {
-        let (rt_builds, rt_rehydrates) = crate::rt::perf_counts();
+        let (rt_builds, rt_rehydrates, rt_updates, rt_tops, rt_pre_hits, rt_pre_misses) = crate::rt::perf_counts();
         Self {
             prep_us: PREP_US.load(Relaxed),
+            prep_stage_us: std::array::from_fn(|i| PREP_STAGE_US[i].load(Relaxed)),
+            exec_us: EXEC_US.load(Relaxed),
+            rec_us: REC_US.load(Relaxed),
+            rt_us: RT_US.load(Relaxed),
+            rt_max_us: RT_MAX_US.swap(0, Relaxed),
+            rt_pre_us: RT_PRE_US.load(Relaxed),
+            alloc_us: ALLOC_US.load(Relaxed),
+            heaps_made: HEAPS_MADE.load(Relaxed),
             wait_us: std::array::from_fn(|i| WAIT_US[i].load(Relaxed)),
             copy_ns: COPY_NS.load(Relaxed),
             copy_bytes: COPY_BYTES.load(Relaxed),
@@ -491,6 +585,10 @@ impl CounterSnapshot {
             mip_bytes: MIP_BYTES.load(Relaxed),
             rt_builds,
             rt_rehydrates,
+            rt_updates,
+            rt_tops,
+            rt_pre_hits,
+            rt_pre_misses,
             pager_refused: crate::pager::refused_total(),
         }
     }
@@ -501,6 +599,14 @@ impl CounterSnapshot {
         let (wait_why, gpu_wait_us) = dominant_wait_reason(&wait_delta);
         FrameDelta {
             prep_us: self.prep_us.saturating_sub(prev.prep_us),
+            prep_stage_us: std::array::from_fn(|i| self.prep_stage_us[i].saturating_sub(prev.prep_stage_us[i])),
+            exec_us: self.exec_us.saturating_sub(prev.exec_us),
+            rec_us: self.rec_us.saturating_sub(prev.rec_us),
+            rt_us: self.rt_us.saturating_sub(prev.rt_us),
+            rt_max_us: self.rt_max_us,
+            rt_pre_us: self.rt_pre_us.saturating_sub(prev.rt_pre_us),
+            alloc_us: self.alloc_us.saturating_sub(prev.alloc_us),
+            heaps_made: self.heaps_made.saturating_sub(prev.heaps_made),
             gpu_wait_us,
             wait_why,
             copy_ns: self.copy_ns.saturating_sub(prev.copy_ns),
@@ -516,6 +622,10 @@ impl CounterSnapshot {
             mip_kb: self.mip_bytes.saturating_sub(prev.mip_bytes) >> 10,
             rt_builds: self.rt_builds.saturating_sub(prev.rt_builds),
             rt_rehydrates: self.rt_rehydrates.saturating_sub(prev.rt_rehydrates),
+            rt_updates: self.rt_updates.saturating_sub(prev.rt_updates),
+            rt_tops: self.rt_tops.saturating_sub(prev.rt_tops),
+            rt_pre_hits: self.rt_pre_hits.saturating_sub(prev.rt_pre_hits),
+            rt_pre_misses: self.rt_pre_misses.saturating_sub(prev.rt_pre_misses),
             pager_refused: self.pager_refused.saturating_sub(prev.pager_refused),
             vram_used_mb: VRAM_USED.load(Relaxed) >> 20,
             vram_target_mb: VRAM_TARGET.load(Relaxed) >> 20,
@@ -528,6 +638,14 @@ impl CounterSnapshot {
 #[derive(Debug, Clone, Copy, Default)]
 struct FrameDelta {
     prep_us: u64,
+    prep_stage_us: [u64; PREP_STAGE_COUNT],
+    exec_us: u64,
+    rec_us: u64,
+    rt_us: u64,
+    rt_max_us: u64,
+    rt_pre_us: u64,
+    alloc_us: u64,
+    heaps_made: u64,
     gpu_wait_us: u64,
     wait_why: &'static str,
     copy_ns: u64,
@@ -543,6 +661,10 @@ struct FrameDelta {
     mip_kb: u64,
     rt_builds: u64,
     rt_rehydrates: u64,
+    rt_updates: u64,
+    rt_tops: u64,
+    rt_pre_hits: u64,
+    rt_pre_misses: u64,
     pager_refused: u64,
     vram_used_mb: u64,
     vram_target_mb: u64,
@@ -550,11 +672,16 @@ struct FrameDelta {
     shared_mb: u64,
 }
 
-fn classify_tag(d: &FrameDelta) -> Tag {
+fn classify_tag(d: &FrameDelta, dt_ms: f64) -> Tag {
     let prep_ms = d.prep_us as f64 / 1000.0;
     let gpu_wait_ms = d.gpu_wait_us as f64 / 1000.0;
     let remap_ms = d.remap_wait_us as f64 / 1000.0;
     let back_ms = d.copy_back_us as f64 / 1000.0;
+    let rt_ms = d.rt_us as f64 / 1000.0;
+    let rt_max_ms = d.rt_max_us as f64 / 1000.0;
+    let rec_ms = d.rec_us as f64 / 1000.0;
+    let alloc_ms = d.alloc_us as f64 / 1000.0;
+    let p_mip_ms = d.prep_stage_us[PREP_MIP] as f64 / 1000.0;
 
     if d.vram_budget_mb > 0
         && d.vram_used_mb > d.vram_budget_mb
@@ -566,7 +693,7 @@ fn classify_tag(d: &FrameDelta) -> Tag {
     if d.pipe_drop > 0 || (d.pipe_making > 0 && prep_ms >= 15.0) {
         return Tag::PipelineCompile;
     }
-    if gpu_wait_ms >= 10.0 && gpu_wait_ms >= prep_ms {
+    if gpu_wait_ms >= 10.0 && gpu_wait_ms >= prep_ms && gpu_wait_ms >= rt_ms {
         return Tag::GpuWait;
     }
     if remap_ms >= 8.0 {
@@ -575,18 +702,27 @@ fn classify_tag(d: &FrameDelta) -> Tag {
     if back_ms >= 8.0 {
         return Tag::CopyBack;
     }
-    // Large streaming mip-upload bursts (>= 16 MiB with >= 15 ms prep) dominate
-    // frame preparation even when routine RT builds ran on the same frame.
-    if d.mip_kb >= 16_384 && prep_ms >= 15.0 {
+    if alloc_ms >= 6.0 && alloc_ms >= p_mip_ms {
+        return Tag::HeapAlloc;
+    }
+    // Large streaming mip-upload bursts dominate frame preparation even when
+    // routine RT builds ran on the same frame.
+    if (d.mip_kb >= 16_384 && (prep_ms >= 15.0 || p_mip_ms >= 8.0)) || p_mip_ms >= 10.0 {
         return Tag::MipUpload;
     }
-    if d.rt_builds.saturating_add(d.rt_rehydrates) >= 4
-        && (prep_ms >= 8.0 || gpu_wait_ms >= 6.0)
-    {
+    // Attribute `rt_build` only on real measured RT/BVH CPU time or massive
+    // burst counts (>= 64 structures), never routine 4-10 BLAS updates.
+    if rt_ms >= 8.0 || rt_max_ms >= 6.0 || d.rt_builds.saturating_add(d.rt_rehydrates) >= 64 {
         return Tag::RtBuild;
     }
     if d.mip_kb >= 4096 && (prep_ms >= 8.0 || gpu_wait_ms >= 6.0) {
         return Tag::MipUpload;
+    }
+    if prep_ms >= 12.0 && prep_ms >= rec_ms {
+        return Tag::CpuPrep;
+    }
+    if rec_ms >= (dt_ms * 0.25).max(10.0) {
+        return Tag::DrawRecord;
     }
     if prep_ms >= 12.0 {
         return Tag::CpuPrep;
@@ -696,6 +832,9 @@ struct MinuteRecord {
     shared_mb: u64,
     heaps_free_mb: u64,
     stream_free_mb: u64,
+    pso_res: u64,
+    cmd_allocs: u64,
+    cmd_allocs_free: usize,
     by_tag: [u64; TAG_COUNT],
 }
 
@@ -791,9 +930,13 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
             writeln!(
                 w,
                 "{{\"kind\":\"hitch\",\"t\":{:.1},\"f\":{},\"dt\":{:.1},\"jump\":{:.1},\"world\":{},\"tag\":\"{}\",\
-                 \"prep\":{:.1},\"gpu_wait\":{:.1},\"wait_why\":\"{}\",\"copy_ms\":{:.1},\"copy_kb\":{},\
+                 \"prep\":{:.1},\"p_ask\":{:.1},\"p_step\":{:.1},\"p_mip\":{:.1},\"p_send\":{:.1},\"p_sp\":{:.1},\"p_card\":{:.1},\
+                 \"exec_ms\":{:.1},\"rec_ms\":{:.1},\"alloc_ms\":{:.1},\"heaps_made\":{},\
+                 \"gpu_wait\":{:.1},\"wait_why\":\"{}\",\"copy_ms\":{:.1},\"copy_kb\":{},\
                  \"back_ms\":{:.1},\"back_kb\":{},\"draws\":{},\"pipe_drop\":{},\"pipe_make\":{},\
-                 \"rt_b\":{},\"rt_r\":{},\"mip_n\":{},\"mip_kb\":{},\"remaps\":{},\"remap_ms\":{:.1},\
+                 \"rt_b\":{},\"rt_r\":{},\"rt_u\":{},\"rt_t\":{},\"rt_ms\":{:.1},\"rt_max\":{:.1},\
+                 \"rt_pre\":{:.1},\"rt_pre_hit\":{},\"rt_pre_miss\":{},\
+                 \"mip_n\":{},\"mip_kb\":{},\"remaps\":{},\"remap_ms\":{:.1},\
                  \"pager_ref\":{},\"vram\":{},\"vram_tgt\":{},\"vram_bgt\":{},\"shared\":{},\"sup\":{}}}",
                 h.t_s,
                 h.frame,
@@ -802,6 +945,16 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
                 h.in_world,
                 h.tag.as_str(),
                 d.prep_us as f64 / 1000.0,
+                d.prep_stage_us[PREP_ASK] as f64 / 1000.0,
+                d.prep_stage_us[PREP_STEP] as f64 / 1000.0,
+                d.prep_stage_us[PREP_MIP] as f64 / 1000.0,
+                d.prep_stage_us[PREP_SEND] as f64 / 1000.0,
+                d.prep_stage_us[PREP_SPARSE] as f64 / 1000.0,
+                d.prep_stage_us[PREP_CARD] as f64 / 1000.0,
+                d.exec_us as f64 / 1000.0,
+                d.rec_us as f64 / 1000.0,
+                d.alloc_us as f64 / 1000.0,
+                d.heaps_made,
                 d.gpu_wait_us as f64 / 1000.0,
                 d.wait_why,
                 d.copy_ns as f64 / 1_000_000.0,
@@ -813,6 +966,13 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
                 d.pipe_making,
                 d.rt_builds,
                 d.rt_rehydrates,
+                d.rt_updates,
+                d.rt_tops,
+                d.rt_us as f64 / 1000.0,
+                d.rt_max_us as f64 / 1000.0,
+                d.rt_pre_us as f64 / 1000.0,
+                d.rt_pre_hits,
+                d.rt_pre_misses,
                 d.mip_uploads,
                 d.mip_kb,
                 d.remaps,
@@ -829,7 +989,8 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
             w,
             "{{\"kind\":\"minute\",\"min\":{},\"frames\":{},\"world_frames\":{},\"fps\":{:.1},\
              \"p50\":{:.1},\"p95\":{:.1},\"p99\":{:.1},\"low1_fps\":{:.1},\"max_dt\":{:.1},\
-             \"hitches\":{},\"vram\":{},\"shared\":{},\"heaps_free\":{},\"stream_free\":{},\"by_tag\":{}}}",
+             \"hitches\":{},\"vram\":{},\"shared\":{},\"heaps_free\":{},\"stream_free\":{},\
+             \"pso_res\":{},\"cmd_allocs\":{},\"cmd_allocs_free\":{},\"by_tag\":{}}}",
             m.minute,
             m.frames,
             m.world_frames,
@@ -844,6 +1005,9 @@ fn write_event<W: Write>(w: &mut W, ev: &Event) -> std::io::Result<()> {
             m.shared_mb,
             m.heaps_free_mb,
             m.stream_free_mb,
+            m.pso_res,
+            m.cmd_allocs,
+            m.cmd_allocs_free,
             format_by_tag(&m.by_tag),
         ),
         Event::Summary(s) => {
@@ -1005,7 +1169,7 @@ impl Tracker {
             self.hitch_ms,
             self.jump_ms,
         ) {
-            let tag = classify_tag(&delta);
+            let tag = classify_tag(&delta, dt_ms);
             self.minute_hitches += 1;
             self.minute_tags[tag as usize] += 1;
             self.session_hitches += 1;
@@ -1046,6 +1210,7 @@ impl Tracker {
             let frames = std::mem::take(&mut self.minute_all_frames);
             let hitches = std::mem::take(&mut self.minute_hitches);
             let mem = crate::hostmem::now();
+            let (cmd_allocs, cmd_allocs_free) = crate::allocators::counts_snapshot();
             minute_out = Some(MinuteRecord {
                 minute: self.minute_index,
                 frames,
@@ -1061,6 +1226,9 @@ impl Tracker {
                 shared_mb: delta.shared_mb,
                 heaps_free_mb: mem.free[crate::hostmem::Place::Card as usize] >> 20,
                 stream_free_mb: mem.streamed_free >> 20,
+                pso_res: crate::pipeline::resident_graphics(),
+                cmd_allocs,
+                cmd_allocs_free,
                 by_tag,
             });
         }
@@ -1295,11 +1463,11 @@ mod tests {
                 shared_mb: 1_024,
                 gpu_wait_us: 15_000,
                 ..base
-            }),
+            }, 60.0),
             Tag::VramSpill
         );
         assert_eq!(
-            classify_tag(&FrameDelta { pipe_drop: 3, ..base }),
+            classify_tag(&FrameDelta { pipe_drop: 3, ..base }, 60.0),
             Tag::PipelineCompile
         );
         assert_eq!(
@@ -1307,24 +1475,51 @@ mod tests {
                 gpu_wait_us: 28_000,
                 prep_us: 6_000,
                 ..base
-            }),
+            }, 60.0),
             Tag::GpuWait
         );
         assert_eq!(
-            classify_tag(&FrameDelta { remap_wait_us: 12_000, ..base }),
+            classify_tag(&FrameDelta { remap_wait_us: 12_000, ..base }, 60.0),
             Tag::RemapWait
         );
         assert_eq!(
-            classify_tag(&FrameDelta { copy_back_us: 11_000, ..base }),
+            classify_tag(&FrameDelta { copy_back_us: 11_000, ..base }, 60.0),
             Tag::CopyBack
         );
         assert_eq!(
+            classify_tag(&FrameDelta { alloc_us: 12_000, heaps_made: 1, ..base }, 55.0),
+            Tag::HeapAlloc
+        );
+        // Routine 8-build frame with 0.8 ms RT CPU time and 11 ms prep must NOT be misclassified as `rt_build`.
+        assert_ne!(
             classify_tag(&FrameDelta {
-                rt_builds: 2,
-                rt_rehydrates: 6,
-                prep_us: 9_500,
+                rt_builds: 8,
+                draws: 9_000,
+                prep_us: 11_000,
+                rt_us: 800,
+                rt_max_us: 300,
                 ..base
-            }),
+            }, 48.0),
+            Tag::RtBuild
+        );
+        // Real RT spike (42 ms measured or 340 builds) classifies as `rt_build`.
+        assert_eq!(
+            classify_tag(&FrameDelta {
+                rt_builds: 340,
+                prep_us: 3_700,
+                rt_us: 42_000,
+                rt_max_us: 18_000,
+                ..base
+            }, 65.0),
+            Tag::RtBuild
+        );
+        assert_eq!(
+            classify_tag(&FrameDelta {
+                rt_builds: 4,
+                rt_us: 10_500,
+                rt_max_us: 6_500,
+                ..base
+            }, 52.0),
             Tag::RtBuild
         );
         assert_eq!(
@@ -1333,7 +1528,7 @@ mod tests {
                 mip_kb: 8_192,
                 prep_us: 9_000,
                 ..base
-            }),
+            }, 55.0),
             Tag::MipUpload
         );
         // Heavy streaming mip bursts take priority over routine concurrent RT builds.
@@ -1345,14 +1540,18 @@ mod tests {
                 mip_kb: 65_536,
                 prep_us: 120_000,
                 ..base
-            }),
+            }, 140.0),
             Tag::MipUpload
         );
         assert_eq!(
-            classify_tag(&FrameDelta { prep_us: 18_000, ..base }),
+            classify_tag(&FrameDelta { prep_us: 18_000, ..base }, 55.0),
             Tag::CpuPrep
         );
-        assert_eq!(classify_tag(&base), Tag::TitleCpu);
+        assert_eq!(
+            classify_tag(&FrameDelta { rec_us: 18_000, prep_us: 6_000, ..base }, 52.0),
+            Tag::DrawRecord
+        );
+        assert_eq!(classify_tag(&base, 50.0), Tag::TitleCpu);
     }
 
     #[test]
@@ -1453,8 +1652,8 @@ mod tests {
         let lines: Vec<&str> = body.lines().collect();
         assert!(lines.len() >= 4, "expected start + hitch + minute + summary, got:\n{body}");
         assert!(lines[0].contains("\"kind\":\"start\""));
-        assert!(lines.iter().any(|l| l.contains("\"kind\":\"hitch\"") && l.contains("\"tag\":\"gpu_wait\"") && l.contains("\"wait_why\":\"present_sync\"")));
-        assert!(lines.iter().any(|l| l.contains("\"kind\":\"minute\"") && l.contains("\"heaps_free\":") && l.contains("\"stream_free\":")));
+        assert!(lines.iter().any(|l| l.contains("\"kind\":\"hitch\"") && l.contains("\"tag\":\"gpu_wait\"") && l.contains("\"wait_why\":\"present_sync\"") && l.contains("\"p_ask\":") && l.contains("\"rt_ms\":") && l.contains("\"rec_ms\":") && l.contains("\"alloc_ms\":")));
+        assert!(lines.iter().any(|l| l.contains("\"kind\":\"minute\"") && l.contains("\"heaps_free\":") && l.contains("\"stream_free\":") && l.contains("\"pso_res\":") && l.contains("\"cmd_allocs\":")));
         assert!(lines.last().unwrap().contains("\"kind\":\"summary\"") && lines.last().unwrap().contains("\"top_hitches\":["));
     }
 }

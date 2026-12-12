@@ -294,10 +294,23 @@ fn copy_if_installed(installed: bool, src: *const u8, dst: *mut u8, len: usize) 
 /// the kernel, not in place.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn below_own_stack(at: usize, len: usize) -> bool {
-    use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
-    let (mut low, mut high) = (0usize, 0usize);
-    // SAFETY: plain query of this thread's stack reservation.
-    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    thread_local! {
+        // A thread's stack reservation bounds `(low, high)` are immutable for
+        // the lifetime of the thread; only `NT_TIB.StackLimit` (`gs:[0x10]`)
+        // moves dynamically as stack pages commit downward.
+        static STACK_LIMITS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    let (low, _high) = STACK_LIMITS.with(|c| {
+        let cached = c.get();
+        if cached.1 != 0 {
+            return cached;
+        }
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: plain query of this thread's stack reservation.
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+        c.set((low, high));
+        (low, high)
+    });
     // The lowest committed address of this thread's stack (`NT_TIB.StackLimit`, at gs:[0x10]).
     let committed: usize;
     // SAFETY: reads this thread's own TEB.
@@ -735,5 +748,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn below_own_stack_caches_limits_across_calls() {
+        let on_stack = 42u64;
+        let stack_addr = &on_stack as *const u64 as usize;
+        // Stack variable is inside committed stack -> never below own stack.
+        assert!(!super::below_own_stack(stack_addr, 8));
+        // Repeated calls exercise the TLS cached `(low, high)` path consistently.
+        for _ in 0..8 {
+            assert!(!super::below_own_stack(stack_addr, 8));
+        }
+        // An address 1 page below NT_TIB.StackLimit (if above stack reserve low) must return true.
+        let (mut low, mut high) = (0usize, 0usize);
+        // SAFETY: plain query of this thread's stack reservation.
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+        let committed: usize;
+        // SAFETY: reads this thread's own TEB.
+        unsafe { std::arch::asm!("mov {}, gs:[0x10]", out(reg) committed, options(nostack, readonly, preserves_flags)) };
+        if committed > low + 0x1000 {
+            assert!(super::below_own_stack(committed - 0x1000, 64));
+        }
+        // Heap address outside stack reservation -> false.
+        let heap_box = Box::new(123u64);
+        assert!(!super::below_own_stack(&*heap_box as *const u64 as usize, 8));
     }
 }

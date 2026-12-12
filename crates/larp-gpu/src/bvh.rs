@@ -163,6 +163,7 @@ fn write_info(info: *mut u8, sizes: [u64; 3]) {
 /// DLL's own.
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title asks a structure's sizes");
+    let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
     match crate::rt::prebuild(inputs as u64, stream as u64) {
         Some(sizes) => write_info(info, sizes),
         None => {
@@ -179,6 +180,9 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
                 // The ABI returns no status: answer zero sizes (see
                 // write_info) instead of leaving the caller's bytes.
                 write_info(info, [0; 3]);
+                if let Some(t0) = t0 {
+                    crate::perflog::note_rt_us(t0.elapsed().as_micros() as u64);
+                }
                 return;
             }
             // SAFETY: `addr` is the bound import address `now_hooked` stored.
@@ -187,13 +191,20 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
             console(this, inputs, stream, info);
         }
     }
+    if let Some(t0) = t0 {
+        crate::perflog::note_rt_us(t0.elapsed().as_micros() as u64);
+    }
 }
 
 /// In place of `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X(
 /// list, count, descs)`: the host structures alone.
 pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
+    let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
     crate::rt::built(list, count, descs);
+    if let Some(t0) = t0 {
+        crate::perflog::note_rt_us(t0.elapsed().as_micros() as u64);
+    }
 }
 
 /// In place of `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X(
@@ -202,7 +213,11 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// build does not read the source, and answers S_OK.
 pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
     let _zone = larp_tracy::zone!("ray tracing: the title rehydrates structures");
+    let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
     crate::rt::rehydrated(list, count, descs, cpu);
+    if let Some(t0) = t0 {
+        crate::perflog::note_rt_us(t0.elapsed().as_micros() as u64);
+    }
     0
 }
 
@@ -211,14 +226,23 @@ pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *
 /// compacts the host's).
 pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     let _zone = larp_tracy::zone!("ray tracing: the title copies a structure");
+    let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
     crate::rt::copied(list, dest, source, mode);
+    if let Some(t0) = t0 {
+        crate::perflog::note_rt_us(t0.elapsed().as_micros() as u64);
+    }
 }
 
 /// In place of `xmem_alloc_wc_256_or_break(size)`: a block of structure memory of `size`
 /// bytes, a host buffer's card address (`crate::rt::block`); the title's own function (`title`)
 /// makes it without host ray tracing, or where no buffer could be made.
 pub fn structure_block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
-    crate::rt::block(size, title)
+    let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+    let r = crate::rt::block(size, title);
+    if let Some(t0) = t0 {
+        crate::perflog::note_rt_us(t0.elapsed().as_micros() as u64);
+    }
+    r
 }
 
 /// In place of `xmem_free_bvh(memory)`: the title gives back the structure memory at `at`
@@ -226,7 +250,12 @@ pub fn structure_block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
 /// handed out goes back to the arena; memory the layer did not make goes where the title sends
 /// it).
 pub fn structure_freed(at: u64) -> bool {
-    crate::rt::freed(at)
+    let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+    let r = crate::rt::freed(at);
+    if let Some(t0) = t0 {
+        crate::perflog::note_rt_us(t0.elapsed().as_micros() as u64);
+    }
+    r
 }
 
 /// The hooks are in place (`apps/larp` detoured the two memory functions, then wrote the
