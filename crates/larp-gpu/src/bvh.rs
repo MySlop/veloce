@@ -200,10 +200,25 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 /// list, count, descs)`: the host structures alone.
 pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
-    let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
+    let perf = crate::perflog::is_enabled().then(|| {
+        let (b0, _, u0, _, _, _) = crate::rt::perf_counts();
+        (std::time::Instant::now(), b0, u0)
+    });
     crate::rt::built(list, count, descs);
-    if let Some(t0) = t0 {
-        crate::perflog::note_rt_us(t0.elapsed().as_micros() as u64);
+    if let Some((t0, b0, u0)) = perf {
+        let us = t0.elapsed().as_micros() as u64;
+        let (b1, _, u1, _, _, _) = crate::rt::perf_counts();
+        let db = b1.saturating_sub(b0);
+        let du = u1.saturating_sub(u0);
+        if du > 0 && db == 0 {
+            crate::perflog::note_rt_update_us(us);
+        } else if du > 0 && db > 0 {
+            let u_us = us.saturating_mul(du) / (db + du);
+            let b_us = us.saturating_sub(u_us);
+            crate::perflog::note_rt_build_and_update_us(b_us, u_us, us);
+        } else {
+            crate::perflog::note_rt_build_us(us);
+        }
     }
 }
 
@@ -216,7 +231,7 @@ pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *
     let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
     crate::rt::rehydrated(list, count, descs, cpu);
     if let Some(t0) = t0 {
-        crate::perflog::note_rt_us(t0.elapsed().as_micros() as u64);
+        crate::perflog::note_rt_rehydrate_us(t0.elapsed().as_micros() as u64);
     }
     0
 }
@@ -229,7 +244,7 @@ pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, m
     let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
     crate::rt::copied(list, dest, source, mode);
     if let Some(t0) = t0 {
-        crate::perflog::note_rt_us(t0.elapsed().as_micros() as u64);
+        crate::perflog::note_rt_build_us(t0.elapsed().as_micros() as u64);
     }
 }
 
@@ -240,7 +255,7 @@ pub fn structure_block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
     let r = crate::rt::block(size, title);
     if let Some(t0) = t0 {
-        crate::perflog::note_rt_us(t0.elapsed().as_micros() as u64);
+        crate::perflog::note_rt_block_us(t0.elapsed().as_micros() as u64);
     }
     r
 }
@@ -253,7 +268,7 @@ pub fn structure_freed(at: u64) -> bool {
     let t0 = crate::perflog::is_enabled().then(std::time::Instant::now);
     let r = crate::rt::freed(at);
     if let Some(t0) = t0 {
-        crate::perflog::note_rt_us(t0.elapsed().as_micros() as u64);
+        crate::perflog::note_rt_block_us(t0.elapsed().as_micros() as u64);
     }
     r
 }

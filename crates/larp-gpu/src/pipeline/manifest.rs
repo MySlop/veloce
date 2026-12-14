@@ -50,8 +50,8 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
-/// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 37] = [
+/// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
+const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -80,6 +80,16 @@ const RUNTIME_ONLY: [&str; 37] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    // Shader dump output only; the saved containers are not inputs to a pipeline.
+    "LARP_SHADER_SAVE",
+    // Where some render targets' memory comes from (#3285, `placedrt`): a
+    // texture is made with the same description either way, so no
+    // pipeline's description or translation follows from it.
+    "LARP_COMMITTED_RT_PLACED_TEST",
+    // Runtime BVH build-flag and recording guard switches: neither reaches a
+    // pipeline's description or shader translation, so live A/B keeps the manifest.
+    "LARP_TLAS_FAST_TRACE",
+    "LARP_RECORD_SET_GUARD",
     // The CPU convolution reverb's bypass (`larp_hle` `dsp`) and the title's
     // recording-thread count (`apps/larp` `subrender`): neither reaches a
     // pipeline's description, so live A/B of either keeps the manifest.
@@ -746,7 +756,7 @@ mod tests {
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_INPUT_SCRIPT", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
             "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX",
-            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_SHADER_REPLACE", "LARP_SHADER_SAVE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
@@ -858,6 +868,32 @@ mod tests {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// Switching the placed render targets (#3285) or runtime RT/recording
+    /// switches on or off keeps the warm manifest: none names a blob.
+    #[test]
+    fn placed_render_target_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for key in [
+            "LARP_COMMITTED_RT_PLACED_TEST",
+            "LARP_TLAS_FAST_TRACE",
+            "LARP_RECORD_SET_GUARD",
+        ] {
+            for value in ["1", "0"] {
+                assert_eq!(
+                    with(Some((key, value))),
+                    base,
+                    "{key}={value} changed the identity"
+                );
+            }
+        }
     }
 
     /// A test harness gives each run its own script file; the path is no input

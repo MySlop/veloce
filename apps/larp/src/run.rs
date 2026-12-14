@@ -232,6 +232,7 @@ pub fn run(
     }
     let _pad_release = PadReleaseGuard;
     larp_gpu::perflog::init(option_env!("LARP_COMMIT_BUILT").unwrap_or("unknown"));
+    larp_hle::modules::lifecycle::on_orderly_shutdown(Box::new(larp_gpu::perflog::shutdown));
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.

@@ -393,8 +393,12 @@ impl Sparse {
             ..Default::default()
         };
         let mut made: Option<ID3D12Resource> = None;
+        let t_comm = crate::perflog::is_enabled().then(std::time::Instant::now);
         // SAFETY: plain creation of a buffer.
         let r = unsafe { host.device.CreateReservedResource(&desc, state, None, &mut made) };
+        if let Some(t) = t_comm {
+            crate::perflog::note_comm_alloc_us(crate::perflog::CommKind::Sparse, t.elapsed().as_micros() as u64);
+        }
         let Some(resource) = r.as_ref().ok().and(made) else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {

@@ -394,6 +394,11 @@ struct Change {
     derived: Option<DerivedSource>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+    /// Detiled CPU/GPU upload ops accumulated as this change's buffers land;
+    /// flushed atomically into `OPS` together with `Op::Copy` + `Op::Shows`
+    /// inside [`complete`] -> [`exchange`] so partial multi-buffer reads never
+    /// create orphan Pass A uploads or set `URGENT_HINT` spuriously.
+    pending_ops: Vec<QueuedOp>,
 }
 
 impl Drop for Change {
@@ -462,12 +467,12 @@ struct Buffer {
 /// Bounded pool of reusable staging buffers for [`Memory`] so streaming bursts
 /// reuse warm physical pages instead of triggering `VirtualAlloc` + tens of
 /// thousands of zero page faults + `VirtualFree` on every mip wave.
-const MEMORY_POOL_MAX_BYTES: usize = 96 << 20;
+const MEMORY_POOL_MAX_BYTES: usize = 192 << 20;
 const MEMORY_POOL_MAX_ENTRY: usize = 48 << 20;
-const MEMORY_POOL_IDLE_MS: u64 = 5_000;
+const MEMORY_POOL_IDLE_MS: u64 = 15_000;
 
 struct MemoryPool {
-    entries: Vec<(Vec<u8>, u64)>,
+    entries: Vec<(Vec<std::mem::MaybeUninit<u8>>, u64)>,
     bytes: usize,
 }
 
@@ -476,7 +481,7 @@ impl MemoryPool {
         Self { entries: Vec::new(), bytes: 0 }
     }
 
-    fn take(&mut self, len: usize) -> Option<Vec<u8>> {
+    fn take(&mut self, len: usize) -> Option<Vec<std::mem::MaybeUninit<u8>>> {
         let max_cap = len.saturating_mul(2).max(len.saturating_add(64 << 10));
         let idx = self
             .entries
@@ -490,7 +495,7 @@ impl MemoryPool {
         Some(buf)
     }
 
-    fn put(&mut self, buf: Vec<u8>, now_ms: u64) -> Vec<Vec<u8>> {
+    fn put(&mut self, buf: Vec<std::mem::MaybeUninit<u8>>, now_ms: u64) -> Vec<Vec<std::mem::MaybeUninit<u8>>> {
         let cap = buf.capacity();
         if cap == 0 || cap > MEMORY_POOL_MAX_ENTRY {
             return vec![buf];
@@ -518,7 +523,7 @@ impl MemoryPool {
         evicted
     }
 
-    fn trim(&mut self, now_ms: u64) -> Vec<Vec<u8>> {
+    fn trim(&mut self, now_ms: u64) -> Vec<Vec<std::mem::MaybeUninit<u8>>> {
         let mut evicted = Vec::new();
         let mut i = 0;
         while i < self.entries.len() {
@@ -559,42 +564,43 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    /// `len` bytes of initialized staging memory, recycled from [`MEMORY_POOL`]
-    /// when a warm buffer of compatible capacity is available (avoiding OS zero
-    /// page faults under `g_tex_mip_lock`), else freshly zero-allocated.
+    /// `len` bytes of uninitialized staging memory, recycled from [`MEMORY_POOL`]
+    /// when a warm buffer of compatible capacity is available, else allocated
+    /// uninitialized via `Vec::<MaybeUninit<u8>>::with_capacity(len)` so the
+    /// title thread avoids serial zero-page-fault storms under `g_tex_mip_lock`.
+    /// DirectStorage workers initialize every byte in `[0..len)` before
+    /// [`Memory::bytes`] is ever called (`!b.failed && b.covered == len`).
     fn pooled(len: usize) -> Arc<Memory> {
-        let mut buf = MEMORY_POOL
+        let buf = MEMORY_POOL
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take(len)
-            .unwrap_or_else(|| vec![0u8; len].into_boxed_slice().into_vec());
-        // Guarantee all `cap` bytes are initialized so `Drop` can safely
-        // reconstruct a full-capacity `Vec<u8>` without reading uninit memory.
+            .unwrap_or_else(|| Vec::<std::mem::MaybeUninit<u8>>::with_capacity(len));
         let cap = buf.capacity();
-        if buf.len() < cap {
-            buf.resize(cap, 0);
-        }
         let mut buf = std::mem::ManuallyDrop::new(buf);
-        let at = buf.as_mut_ptr();
+        let at = buf.as_mut_ptr().cast::<u8>();
         Arc::new(Memory { at, len, cap })
     }
 
     /// The bytes, to read.
     ///
     /// # Safety
-    /// Every byte has landed: no request writes them but one that brings
-    /// bytes already landed again (said, [`OUTSIDE`]).
+    /// Every byte in `[0..self.len)` has landed successfully (`!b.failed &&
+    /// b.covered == self.len` in [`landed`]), initializing the full slice, and
+    /// no concurrent writer modifies it.
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `pooled`'s allocation (`len <= cap`), live while `self` is; the caller's.
+        // SAFETY: `pooled`'s allocation (`len <= cap`), live while `self` is;
+        // caller guarantees every byte in `[0..self.len)` was written before read.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: `pooled` created a `Vec<u8>` with `len == cap` and transferred
-        // ownership via `ManuallyDrop`; reconstructed once here.
-        let buf = unsafe { Vec::from_raw_parts(self.at, self.cap, self.cap) };
+        // SAFETY: `pooled` allocated a `Vec<MaybeUninit<u8>>` with capacity
+        // `self.cap` and transferred ownership via `ManuallyDrop`; `len = 0`
+        // preserves the allocation without assuming any byte is initialized.
+        let buf = unsafe { Vec::from_raw_parts(self.at.cast::<std::mem::MaybeUninit<u8>>(), 0, self.cap) };
         let evicted = MEMORY_POOL
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -680,23 +686,115 @@ struct QueuedOp {
     op: Op,
     /// Estimated GPU copy bytes for [`take_paced`] budgeting.
     bytes: u64,
-    /// Meaningful on [`Op::Shows`]: true when updating an already-resident
-    /// handle (mip upgrade, mip drop, or packer move) that may safely defer
-    /// across submissions; false for first-residency and `loaded: true`.
+    /// Meaningful on [`Op::Shows`]: true for streamed mip handles (including
+    /// `Kind::Whole`, first-residency `Kind::InPlace`, upgrades, drops, and
+    /// packer moves) that pace under [`take_paced`]; false only for `loaded: true`.
     deferrable: bool,
 }
 
 static OPS: Mutex<Vec<QueuedOp>> = Mutex::new(Vec::new());
+/// True when `OPS` may contain a strictly urgent change (`loaded: true`,
+/// `!deferrable` `Op::Shows`, or an incomplete orphan write without `Shows`).
+/// Always updated under `OPS` so submits after frame budget exhaustion can
+/// skip locking/scanning `OPS` in O(1) without race conditions.
+static URGENT_HINT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Last observed count of deferred changes sitting in `OPS`, for O(1) backlog
+/// checks and fast-path returns.
+static LAST_DEFERRED: AtomicUsize = AtomicUsize::new(0);
 
-fn queue(ops: impl IntoIterator<Item = QueuedOp>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+/// Prepends `front` ahead of the existing elements in `queue`, preserving order
+/// of both slices.
+fn prepend_vec<T>(queue: &mut Vec<T>, mut front: Vec<T>) {
+    if front.is_empty() {
+        return;
+    }
+    let existing = std::mem::take(queue);
+    front.extend(existing);
+    *queue = front;
+}
+
+/// Re-queues un-drained `ops` at the front of `OPS` (preserving their original
+/// FIFO and `Copy` dependency order ahead of any already-deferred or newly
+/// arrived ops) and kicks any unmade `Hosted` textures in `ops` to
+/// [`made_ahead`] / [`made_ahead_loaded`] outside the `OPS` lock so the
+/// background maker thread creates them before the next submission.
+pub(crate) fn push_back_ops(ops: Vec<Op>) {
+    if ops.is_empty() {
+        return;
+    }
+    let mut loaded_ptrs = crate::host::FastSet::default();
+    for op in &ops {
+        if let Op::Shows { hosted, loaded: true, .. } = op {
+            loaded_ptrs.insert(Arc::as_ptr(hosted) as usize);
+        }
+    }
+    let mut seen = crate::host::FastSet::default();
+    let mut kick = |h: &Arc<Hosted>| {
+        let ptr = Arc::as_ptr(h) as usize;
+        if h.made().is_none() && !h.unmade() && seen.insert(ptr) {
+            if loaded_ptrs.contains(&ptr) {
+                made_ahead_loaded(h);
+            } else {
+                made_ahead(h);
+            }
+        }
+    };
+    let mut requeued = Vec::with_capacity(ops.len());
+    let mut pushed_shows = 0u64;
+    let mut has_urgent = false;
+    for op in ops {
+        let (bytes, deferrable) = match &op {
+            Op::Upload { into, .. } => {
+                kick(into);
+                (into.bytes_estimate(), false)
+            }
+            Op::GpuUpload { into, .. } => {
+                kick(into);
+                (into.bytes_estimate(), false)
+            }
+            Op::Copy { from, into, .. } => {
+                kick(from);
+                kick(into);
+                (into.bytes_estimate(), false)
+            }
+            Op::Shows { hosted, loaded, .. } => {
+                kick(hosted);
+                pushed_shows += 1;
+                if *loaded {
+                    has_urgent = true;
+                }
+                (0, !*loaded)
+            }
+        };
+        requeued.push(QueuedOp { op, bytes, deferrable });
+    }
+    if pushed_shows == 0 {
+        has_urgent = true;
+    }
+    let total_deferred = {
+        let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        prepend_vec(&mut queued, requeued);
+        if has_urgent {
+            URGENT_HINT.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let shows = queued.iter().filter(|q| matches!(q.op, Op::Shows { .. })).count();
+        let total = shows.max(pushed_shows as usize);
+        LAST_DEFERRED.store(total, Relaxed);
+        total as u64
+    };
+    crate::perflog::note_mip_deferred(total_deferred);
 }
 
 /// What waits for the submission about to start, in order.
 #[allow(dead_code)]
 pub(crate) fn take() -> Vec<Op> {
     let _zone = larp_tracy::zone_fine!("mips: take queued operations");
-    let queued = std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()));
+    let queued = {
+        let mut guard = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        URGENT_HINT.store(false, std::sync::atomic::Ordering::Release);
+        LAST_DEFERRED.store(0, Relaxed);
+        std::mem::take(&mut *guard)
+    };
     queued.into_iter().map(|q| q.op).collect()
 }
 
@@ -709,9 +807,12 @@ struct PaceItem {
     copy_from: Option<usize>,
     /// For `Op::Shows`, the handle being published.
     shows_handle: Option<u64>,
-    /// True if this individual op is urgent (`Op::GpuUpload`, `loaded: true`,
-    /// or first-residency `Op::Shows`).
+    /// True only if this op is strictly urgent (`loaded: true` `Op::Shows`).
     urgent: bool,
+    /// True for `Op::GpuUpload`: prioritized ahead of CPU uploads within the
+    /// `(max_deferred_changes, max_deferred_bytes)` budget so `detile_gpu`'s
+    /// 16 MiB 2-arena scratch pool recycles every submission.
+    gpu_priority: bool,
     /// Estimated GPU copy bytes for this op.
     bytes: u64,
 }
@@ -719,170 +820,416 @@ struct PaceItem {
 /// Decides which ops in `items` drain now versus defer to the next submission,
 /// splitting ONLY on complete `(Upload/GpuUpload/Copy..., Shows)` change
 /// boundaries while preserving:
-/// 1. Immediate draining of urgent changes (`loaded: true`, `Op::GpuUpload`,
-///    first-residency handles, and incomplete uploads without a `Shows` yet).
-/// 2. Per-handle FIFO order (`Op::Shows` on the same handle).
-/// 3. `Op::Copy` `from -> into` and shared-`Hosted` (`Store::find`) dependency order.
+/// 1. Immediate draining of strictly urgent changes (`loaded: true` and
+///    incomplete orphan uploads without a `Shows` yet) plus their dependencies.
+/// 2. Priority draining of `Op::GpuUpload` groups (plus dependencies) within
+///    `(max_deferred_changes, max_deferred_bytes)` so `detile_gpu`'s 16 MiB
+///    scratch pool recycles promptly every submission.
+/// 3. Paced FIFO draining of remaining streamed mip waves (`Kind::Whole`,
+///    first-residency `Kind::InPlace`, upgrades, drops, packer moves) within
+///    the remaining `(max_deferred_changes, max_deferred_bytes)` budget.
+/// 4. Strict per-handle FIFO order (`Op::Shows` on the same handle) and
+///    `Op::Copy` `from -> into` / shared-`Hosted` (`Store::find`) ordering.
 ///
 /// Returns `(take_mask, remaining_deferred_changes)`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn select_paced(items: &[PaceItem], max_deferred_changes: usize, max_deferred_bytes: u64) -> (Vec<bool>, usize) {
+    let (mask, remaining, _, _) = select_paced_usage(items, max_deferred_changes, max_deferred_bytes, true);
+    (mask, remaining)
+}
+
+/// Core pacing selector returning `(take_mask, remaining_deferred_changes,
+/// taken_deferrable_changes, taken_deferrable_bytes)`.
+/// When `allow_oversize_first` is true (the first deferrable op of a frame), a
+/// single texture larger than `max_deferred_bytes` still drains to guarantee
+/// forward progress; subsequent submits within the same frame set it to false
+/// so multi-submit frames cannot creep past the per-frame byte budget.
+fn select_paced_usage(
+    items: &[PaceItem],
+    max_deferred_changes: usize,
+    max_deferred_bytes: u64,
+    allow_oversize_first: bool,
+) -> (Vec<bool>, usize, usize, u64) {
     if items.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, 0, 0);
     }
     struct Group {
-        hosted: usize,
-        handle: Option<u64>,
         copy_froms: Vec<usize>,
-        is_reshow: bool,
+        deps: Vec<usize>,
         urgent: bool,
+        gpu_priority: bool,
         bytes: u64,
         take: bool,
     }
     let mut groups: Vec<Group> = Vec::new();
-    let mut owner_group: crate::host::FastMap<usize, usize> = crate::host::FastMap::default();
+    let mut first_show_of_target: crate::host::FastMap<usize, (usize, usize)> = crate::host::FastMap::default();
+    let mut show_groups_of_target: Vec<(usize, usize)> = Vec::new();
+    let mut last_handle_group: crate::host::FastMap<u64, usize> = crate::host::FastMap::default();
     let mut group_of_op = vec![usize::MAX; items.len()];
 
-    // Pass 1: every `Op::Shows` opens a change group in completion order. The
-    // first `Op::Shows` for a `Hosted` owns all writes targeting it; any later
-    // `Op::Shows` of that same `Hosted` is a `Store::find` reshow depending on it.
+    // Pass 1: every `Op::Shows` opens a change group in completion order,
+    // preserving per-handle FIFO (`prev_h < g_idx`). Do NOT register read-only
+    // `Store::find` `Op::Shows` as writers of `item.target`; only actual write
+    // ops in Pass 2 register `writer_group`, preventing `Copy::from -> later
+    // Op::Shows` dependency cycles.
     for (idx, item) in items.iter().enumerate() {
         if let Some(handle) = item.shows_handle {
-            let is_reshow = owner_group.contains_key(&item.target);
             let g_idx = groups.len();
+            let mut deps = Vec::new();
+            if let Some(&prev_h) = last_handle_group.get(&handle) {
+                deps.push(prev_h);
+            }
             groups.push(Group {
-                hosted: item.target,
-                handle: Some(handle),
                 copy_froms: Vec::new(),
-                is_reshow,
+                deps,
                 urgent: item.urgent,
+                gpu_priority: item.gpu_priority,
                 bytes: item.bytes,
                 take: false,
             });
-            if !is_reshow {
-                owner_group.insert(item.target, g_idx);
-            }
+            first_show_of_target.entry(item.target).or_insert((idx, g_idx));
+            show_groups_of_target.push((item.target, g_idx));
+            last_handle_group.insert(handle, g_idx);
             group_of_op[idx] = g_idx;
         }
     }
 
-    // Pass 2: attach `Upload` / `GpuUpload` / `Copy` ops to their owning `Shows`
-    // group (or to an urgent orphan group if the change has not completed yet).
+    // Pass 2: attach `Upload` / `GpuUpload` / `Copy` write ops at `idx` to the
+    // first `Op::Shows` of `item.target` strictly after `idx` (or to an urgent
+    // orphan group if no `Op::Shows` follows `idx`), recording `writer_group`
+    // ONLY for `Hosted` targets that actually have a write in `items`.
+    let mut writer_group: crate::host::FastMap<usize, usize> = crate::host::FastMap::default();
     let mut orphan_group: crate::host::FastMap<usize, usize> = crate::host::FastMap::default();
     for (idx, item) in items.iter().enumerate() {
         if item.shows_handle.is_some() {
             continue;
         }
-        let g_idx = if let Some(&g_idx) = owner_group.get(&item.target) {
-            g_idx
+        let g_idx = if let Some(&(show_idx, show_g)) = first_show_of_target.get(&item.target)
+            && show_idx > idx
+        {
+            writer_group.entry(item.target).or_insert(show_g);
+            show_g
         } else {
-            *orphan_group.entry(item.target).or_insert_with(|| {
+            let og = *orphan_group.entry(item.target).or_insert_with(|| {
                 let g_idx = groups.len();
                 groups.push(Group {
-                    hosted: item.target,
-                    handle: None,
                     copy_froms: Vec::new(),
-                    is_reshow: false,
+                    deps: Vec::new(),
                     urgent: true,
+                    gpu_priority: false,
                     bytes: 0,
                     take: false,
                 });
                 g_idx
-            })
+            });
+            writer_group.entry(item.target).or_insert(og);
+            og
         };
         let g = &mut groups[g_idx];
         g.bytes = g.bytes.saturating_add(item.bytes);
         g.urgent |= item.urgent;
+        g.gpu_priority |= item.gpu_priority;
         if let Some(from) = item.copy_from {
             g.copy_froms.push(from);
         }
         group_of_op[idx] = g_idx;
     }
 
-    // Pass 3 (reverse): propagate urgency backwards across per-handle FIFO and
-    // `Hosted` (`Copy::from` / reshow) dependencies so an urgent change (e.g.
-    // `GpuUpload` or first-residency `Store::find`) never runs ahead of an
-    // earlier deferrable dependency.
-    let mut need_handle: crate::host::FastSet<u64> = crate::host::FastSet::default();
-    let mut need_hosted: crate::host::FastSet<usize> = crate::host::FastSet::default();
-    for g in groups.iter_mut().rev() {
-        if !g.urgent
-            && (g.handle.is_some_and(|h| need_handle.contains(&h)) || need_hosted.contains(&g.hosted))
+    // Wire `Store::find` reshow dependencies: any `Op::Shows` of `target`
+    // coming strictly after the group that writes `target` depends on it.
+    for (target, g_idx) in show_groups_of_target {
+        if let Some(&w) = writer_group.get(&target)
+            && w != g_idx
+            && (groups[w].urgent || w < g_idx)
+            && !groups[g_idx].deps.contains(&w)
         {
-            g.urgent = true;
+            groups[g_idx].deps.push(w);
         }
-        if g.urgent {
-            if let Some(h) = g.handle {
-                need_handle.insert(h);
+    }
+
+    // Resolve `Copy::from` edges strictly against actual writers (`writer_group`)
+    // that precede `g_idx` (or urgent orphan writers), guaranteeing a DAG
+    // (`dep < g_idx` for every non-urgent dependency).
+    for g_idx in 0..groups.len() {
+        let copy_froms = std::mem::take(&mut groups[g_idx].copy_froms);
+        for from in copy_froms {
+            if let Some(&dep) = writer_group.get(&from)
+                && dep != g_idx
+                && (groups[dep].urgent || dep < g_idx)
+                && !groups[g_idx].deps.contains(&dep)
+            {
+                groups[g_idx].deps.push(dep);
             }
-            for &from in &g.copy_froms {
-                need_hosted.insert(from);
-            }
-            if g.is_reshow {
-                need_hosted.insert(g.hosted);
+        }
+        debug_assert!(
+            groups[g_idx].urgent || groups[g_idx].deps.iter().all(|&d| d < g_idx || groups[d].urgent),
+            "select_paced_usage: non-urgent group {g_idx} has non-DAG dependency {:?}",
+            groups[g_idx].deps,
+        );
+    }
+
+    // Pass A: drain strictly urgent groups (`loaded: true`, incomplete orphan
+    // uploads) plus their entire transitive dependency closure unconditionally.
+    let mut stack = Vec::new();
+    for i in 0..groups.len() {
+        if groups[i].urgent && !groups[i].take {
+            stack.push(i);
+            while let Some(u) = stack.pop() {
+                if groups[u].take {
+                    continue;
+                }
+                groups[u].take = true;
+                for &dep in &groups[u].deps {
+                    if !groups[dep].take {
+                        stack.push(dep);
+                    }
+                }
             }
         }
     }
 
-    // Pass 4 (forward): drain all urgent groups, plus deferrable groups within
-    // `(max_deferred_changes, max_deferred_bytes)` while preserving deferred
-    // per-handle and `Copy`/`Hosted` dependencies.
-    let mut deferred_handles: crate::host::FastSet<u64> = crate::host::FastSet::default();
-    let mut deferred_hosted: crate::host::FastSet<usize> = crate::host::FastSet::default();
     let mut taken_deferrable_changes = 0usize;
     let mut taken_deferrable_bytes = 0u64;
-    let mut remaining_changes = 0usize;
 
-    for g in &mut groups {
-        if g.urgent {
-            g.take = true;
+    // Pass B: prioritize `Op::GpuUpload` groups (and any untaken transitive
+    // dependencies) within `(max_deferred_changes, max_deferred_bytes)` so
+    // `detile_gpu`'s 16 MiB scratch arenas recycle promptly every submit.
+    for i in 0..groups.len() {
+        if !groups[i].gpu_priority || groups[i].take {
             continue;
         }
-        let blocked = g.handle.is_some_and(|h| deferred_handles.contains(&h))
-            || g.copy_froms.iter().any(|from| deferred_hosted.contains(from))
-            || (g.is_reshow && deferred_hosted.contains(&g.hosted));
-        let budget_ok = if max_deferred_changes == 0 || (g.bytes > 0 && max_deferred_bytes == 0) {
+        let mut chain = Vec::new();
+        let mut in_chain = crate::host::FastSet::default();
+        stack.clear();
+        stack.push(i);
+        while let Some(u) = stack.pop() {
+            if groups[u].take || !in_chain.insert(u) {
+                continue;
+            }
+            chain.push(u);
+            for &dep in &groups[u].deps {
+                if !groups[dep].take {
+                    stack.push(dep);
+                }
+            }
+        }
+        let chain_changes = chain.len();
+        let chain_bytes = chain.iter().fold(0u64, |acc, &u| acc.saturating_add(groups[u].bytes));
+        let budget_ok = if max_deferred_changes == 0 || (chain_bytes > 0 && max_deferred_bytes == 0) {
             false
-        } else if taken_deferrable_changes == 0 {
-            // Guarantee forward progress for a single oversized texture when
-            // both budgets are non-zero.
+        } else if allow_oversize_first && taken_deferrable_bytes == 0 {
+            true
+        } else {
+            taken_deferrable_changes.saturating_add(chain_changes) <= max_deferred_changes
+                && taken_deferrable_bytes.saturating_add(chain_bytes) <= max_deferred_bytes
+        };
+        if budget_ok {
+            for u in chain {
+                groups[u].take = true;
+            }
+            taken_deferrable_changes += chain_changes;
+            taken_deferrable_bytes = taken_deferrable_bytes.saturating_add(chain_bytes);
+        }
+    }
+
+    // Pass C: drain remaining streamed mip groups in FIFO order within the
+    // remaining `(max_deferred_changes, max_deferred_bytes)` budget, blocking
+    // any group whose dependency was deferred.
+    let mut pass_c_oversize_used = false;
+    for i in 0..groups.len() {
+        if groups[i].take {
+            continue;
+        }
+        let blocked = groups[i].deps.iter().any(|&dep| !groups[dep].take);
+        let bytes = groups[i].bytes;
+        let oversize_progress = allow_oversize_first
+            && !pass_c_oversize_used
+            && bytes > max_deferred_bytes
+            && taken_deferrable_changes < max_deferred_changes
+            && taken_deferrable_bytes < max_deferred_bytes;
+        let budget_ok = if max_deferred_changes == 0 || (bytes > 0 && max_deferred_bytes == 0) {
+            false
+        } else if oversize_progress {
+            // Guarantee forward progress for a single oversized texture (> max_deferred_bytes)
+            // while remaining budget is still non-zero, so 0-byte `Shows` ops or a small
+            // Pass B `GpuUpload` cannot starve it across frames, without exceeding an already
+            // exhausted byte budget.
             true
         } else {
             taken_deferrable_changes < max_deferred_changes
-                && taken_deferrable_bytes.saturating_add(g.bytes) <= max_deferred_bytes
+                && taken_deferrable_bytes.saturating_add(bytes) <= max_deferred_bytes
         };
         if !blocked && budget_ok {
-            g.take = true;
-            taken_deferrable_changes += 1;
-            taken_deferrable_bytes = taken_deferrable_bytes.saturating_add(g.bytes);
-        } else {
-            g.take = false;
-            remaining_changes += 1;
-            if let Some(h) = g.handle {
-                deferred_handles.insert(h);
+            if oversize_progress {
+                pass_c_oversize_used = true;
             }
-            deferred_hosted.insert(g.hosted);
+            groups[i].take = true;
+            taken_deferrable_changes += 1;
+            taken_deferrable_bytes = taken_deferrable_bytes.saturating_add(bytes);
         }
     }
 
+    let remaining_changes = groups.iter().filter(|g| !g.take).count();
     let mask = group_of_op.into_iter().map(|g_idx| groups[g_idx].take).collect();
-    (mask, remaining_changes)
+    (mask, remaining_changes, taken_deferrable_changes, taken_deferrable_bytes)
 }
 
-/// Paced drain of queued mip operations (`Host::mips_send`): always drains
-/// urgent changes immediately (`loaded: true`, `Op::GpuUpload`, first-residency
-/// handles, and incomplete multi-buffer uploads) while capping deferrable
-/// upgrades, drops, and compaction moves to `(max_deferred_changes,
-/// max_deferred_bytes)` per submission. Splits only on complete change
-/// boundaries, preserves per-handle FIFO and `Copy` dependency order, leaves
-/// remaining deferred ops at the front of `OPS`, and reports the backlog to
-/// `perflog::note_mip_deferred`.
+/// Per-frame deferrable mip-upload budget trackers, reset once per presented
+/// frame by [`begin_frame`] so multi-submit frames (10-15 submits/frame) share
+/// a single frame budget rather than draining `N * max_submit` changes at once.
+static FRAME_DEFERRED_CHANGES: AtomicUsize = AtomicUsize::new(0);
+static FRAME_DEFERRED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Resets the per-frame deferrable mip-upload budget at each present boundary.
+pub(crate) fn begin_frame() {
+    FRAME_DEFERRED_CHANGES.store(0, Relaxed);
+    FRAME_DEFERRED_BYTES.store(0, Relaxed);
+}
+
+/// Refunds deferrable changes and bytes pushed back to `OPS` when `Host::mips_send`
+/// cuts a submission after a synchronous `texheap` block creation.
+#[allow(dead_code)]
+pub(crate) fn refund_frame_budget(changes: usize, bytes: u64) {
+    if changes > 0 {
+        let _ = FRAME_DEFERRED_CHANGES.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(changes)));
+    }
+    if bytes > 0 {
+        let _ = FRAME_DEFERRED_BYTES.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(bytes)));
+    }
+}
+
+/// Pauses further deferrable mip drains for the remainder of the current frame
+/// (reset at [`begin_frame`]), without blocking strictly urgent `loaded: true`
+/// ops. Called when `Host::mips_send` defers on a busy or `NEVER_ALLOCATE`
+/// streamed texture so submits #2..#N in the same frame take the O(1) fast path
+/// instead of re-scanning and prepending `OPS`.
+pub(crate) fn pause_frame_deferrable() {
+    FRAME_DEFERRED_CHANGES.store(usize::MAX, Relaxed);
+    FRAME_DEFERRED_BYTES.store(u64::MAX, Relaxed);
+}
+
+/// Maximum number of unique unmade `Hosted` textures collected from the front
+/// of `OPS` per rolling lookahead re-kick.
+const LOOKAHEAD_LIMIT: usize = 384;
+
+/// Collects up to `limit` unique unmade `(Hosted, loaded)` targets from the
+/// front of `queued` while `OPS` is held; caller kicks them outside `OPS`.
+fn collect_lookahead(queued: &[QueuedOp], limit: usize) -> Vec<(Arc<Hosted>, bool)> {
+    let mut loaded_ptrs = crate::host::FastSet::default();
+    for q in queued.iter().take(limit.saturating_mul(3)) {
+        if let Op::Shows { hosted, loaded: true, .. } = &q.op {
+            loaded_ptrs.insert(Arc::as_ptr(hosted) as usize);
+        }
+    }
+    let mut seen = crate::host::FastSet::default();
+    let mut out = Vec::new();
+    let mut push = |h: &Arc<Hosted>| -> bool {
+        if out.len() >= limit {
+            return true;
+        }
+        let ptr = Arc::as_ptr(h) as usize;
+        if h.made().is_none() && !h.unmade() && seen.insert(ptr) {
+            out.push((h.clone(), loaded_ptrs.contains(&ptr)));
+        }
+        out.len() >= limit
+    };
+    for q in queued {
+        let full = match &q.op {
+            Op::Upload { into, .. } | Op::GpuUpload { into, .. } => push(into),
+            Op::Copy { from, into, .. } => push(from) || push(into),
+            Op::Shows { hosted, .. } => push(hosted),
+        };
+        if full {
+            break;
+        }
+    }
+    out
+}
+
+fn kick_collected_lookahead(items: Vec<(Arc<Hosted>, bool)>) {
+    for (hosted, loaded) in items {
+        if loaded {
+            made_ahead_loaded(&hosted);
+        } else {
+            made_ahead(&hosted);
+        }
+    }
+}
+
+/// Re-kicks up to [`LOOKAHEAD_LIMIT`] unmade `Hosted` textures from the front
+/// of `OPS` to `larp-mips-textures` once `UNDRAINED` has VRAM headroom, so
+/// textures past the initial streaming wave are never permanently abandoned.
+pub(crate) fn kick_lookahead() {
+    if LAST_DEFERRED.load(Relaxed) == 0 || crate::texevents::early_undrained().bytes >= early_bytes_most() {
+        return;
+    }
+    let items = {
+        let queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        if queued.is_empty() {
+            return;
+        }
+        collect_lookahead(&queued, LOOKAHEAD_LIMIT)
+    };
+    kick_collected_lookahead(items);
+}
+
+/// Last observed number of deferred mip changes in `OPS` (O(1) lock-free read).
+pub(crate) fn deferred_count() -> usize {
+    LAST_DEFERRED.load(Relaxed)
+}
+
+/// Paced drain of queued mip operations (`Host::mips_send`): enforces both a
+/// per-frame ceiling `(max_frame_changes, max_frame_bytes)` across all submits
+/// of the current frame and a per-submit ceiling `(max_submit_changes,
+/// max_submit_bytes)`, while always draining strictly urgent changes (`loaded:
+/// true` and incomplete orphan multi-buffer uploads) unconditionally.
+pub(crate) fn take_paced_frame(
+    max_frame_changes: usize,
+    max_frame_bytes: u64,
+    max_submit_changes: usize,
+    max_submit_bytes: u64,
+) -> (Vec<Op>, usize) {
+    let used_changes = FRAME_DEFERRED_CHANGES.load(Relaxed);
+    let used_bytes = FRAME_DEFERRED_BYTES.load(Relaxed);
+    let rem_changes = max_frame_changes.saturating_sub(used_changes).min(max_submit_changes);
+    let rem_bytes = max_frame_bytes.saturating_sub(used_bytes).min(max_submit_bytes);
+    let (ops, remaining, took_changes, took_bytes) =
+        take_paced_inner(rem_changes, rem_bytes, used_bytes == 0);
+    if took_changes > 0 {
+        FRAME_DEFERRED_CHANGES.fetch_add(took_changes, Relaxed);
+    }
+    if took_bytes > 0 {
+        FRAME_DEFERRED_BYTES.fetch_add(took_bytes, Relaxed);
+    }
+    (ops, remaining)
+}
+
+/// Paced drain of queued mip operations with explicit per-call budgets.
 #[allow(dead_code)]
 pub(crate) fn take_paced(max_deferred_changes: usize, max_deferred_bytes: u64) -> (Vec<Op>, usize) {
+    let (ops, remaining, _, _) = take_paced_inner(max_deferred_changes, max_deferred_bytes, true);
+    (ops, remaining)
+}
+
+fn take_paced_inner(
+    max_deferred_changes: usize,
+    max_deferred_bytes: u64,
+    allow_oversize_first: bool,
+) -> (Vec<Op>, usize, usize, u64) {
+    // O(1) lock-free fast path for submits #2..#N after the frame's deferrable
+    // budget is spent and no urgent/orphan ops were queued since the last drain.
+    if (max_deferred_changes == 0 || max_deferred_bytes == 0)
+        && !URGENT_HINT.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return (Vec::new(), LAST_DEFERRED.load(Relaxed), 0, 0);
+    }
     let _zone = larp_tracy::zone_fine!("mips: take paced queued operations");
-    let (taken, remaining) = {
+    let (taken, remaining, took_changes, took_bytes, lookahead) = {
         let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
         if queued.is_empty() {
-            (Vec::new(), 0)
+            URGENT_HINT.store(false, std::sync::atomic::Ordering::Release);
+            LAST_DEFERRED.store(0, Relaxed);
+            (Vec::new(), 0, 0, 0, Vec::new())
         } else {
             let items: Vec<PaceItem> = queued
                 .iter()
@@ -892,13 +1239,15 @@ pub(crate) fn take_paced(max_deferred_changes: usize, max_deferred_bytes: u64) -
                         copy_from: None,
                         shows_handle: None,
                         urgent: false,
+                        gpu_priority: false,
                         bytes: q.bytes,
                     },
                     Op::GpuUpload { into, .. } => PaceItem {
                         target: Arc::as_ptr(into) as usize,
                         copy_from: None,
                         shows_handle: None,
-                        urgent: true,
+                        urgent: false,
+                        gpu_priority: true,
                         bytes: q.bytes,
                     },
                     Op::Copy { from, into, .. } => PaceItem {
@@ -906,6 +1255,7 @@ pub(crate) fn take_paced(max_deferred_changes: usize, max_deferred_bytes: u64) -
                         copy_from: Some(Arc::as_ptr(from) as usize),
                         shows_handle: None,
                         urgent: false,
+                        gpu_priority: false,
                         bytes: q.bytes,
                     },
                     Op::Shows { handle, hosted, loaded } => PaceItem {
@@ -913,11 +1263,13 @@ pub(crate) fn take_paced(max_deferred_changes: usize, max_deferred_bytes: u64) -
                         copy_from: None,
                         shows_handle: Some(*handle),
                         urgent: *loaded || !q.deferrable,
+                        gpu_priority: false,
                         bytes: q.bytes,
                     },
                 })
                 .collect();
-            let (mask, remaining) = select_paced(&items, max_deferred_changes, max_deferred_bytes);
+            let (mask, remaining, took_changes, took_bytes) =
+                select_paced_usage(&items, max_deferred_changes, max_deferred_bytes, allow_oversize_first);
             let all = std::mem::take(&mut *queued);
             let mut taken = Vec::with_capacity(all.len());
             let mut deferred = Vec::new();
@@ -929,11 +1281,24 @@ pub(crate) fn take_paced(max_deferred_changes: usize, max_deferred_bytes: u64) -
                 }
             }
             *queued = deferred;
-            (taken, remaining)
+            // Pass A unconditionally drains every urgent and orphan group in `OPS`.
+            URGENT_HINT.store(false, std::sync::atomic::Ordering::Release);
+            LAST_DEFERRED.store(remaining, Relaxed);
+            let lookahead = if remaining > 0
+                && crate::texevents::early_undrained().bytes < early_bytes_most()
+            {
+                collect_lookahead(&queued, LOOKAHEAD_LIMIT)
+            } else {
+                Vec::new()
+            };
+            (taken, remaining, took_changes, took_bytes, lookahead)
         }
     };
+    if !lookahead.is_empty() {
+        kick_collected_lookahead(lookahead);
+    }
     crate::perflog::note_mip_deferred(remaining as u64);
-    (taken, remaining)
+    (taken, remaining, took_changes, took_bytes)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1011,6 +1376,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) -
         found_hashes,
         derived,
         hashes: Hashes::new(),
+        pending_ops: Vec::new(),
     });
     ahead
 }
@@ -1546,11 +1912,6 @@ pub fn landed(into: Destination, ok: bool) {
     drop(b);
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        // Queued under the handles' lock, before a completion it allows.
-        if let Some(upload) = d.upload {
-            queue([upload]);
-        }
-        queue(d.gpu);
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }
@@ -1558,6 +1919,12 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
+        // Hold upload ops on the Change until `complete()` -> `exchange()` flushes
+        // them atomically with `Op::Copy` + `Op::Shows` under one `OPS` lock.
+        if let Some(upload) = d.upload {
+            c.pending_ops.push(upload);
+        }
+        c.pending_ops.extend(d.gpu);
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
@@ -1624,56 +1991,200 @@ fn burst_workers(cpus: usize) -> usize {
     (cpus / 2).saturating_sub(1).min(3)
 }
 
-/// Has `hosted`'s host texture made ahead of the drain that records its
-/// upload (`Host::mips_send`), which would otherwise make it on the submit
-/// thread in the middle of recording its list: tens of microseconds each,
-/// thousands at once while the city streams in. Made on one thread of its
-/// own ([`Ahead`]), not here: the threads that detile reads are the
-/// storage threads, sixteen of them, and all making textures at once they
-/// wait on the allocator's lock (`crate::texheap`) about five times as
-/// long as one alone.
-///
-/// Each is given once, and at most [`EARLY_MOST`] wait to be made, or
-/// wait for their drain once made early; past that, and if there is no
-/// thread, it is left to the drain. One not made yet when the drain needs
-/// it is made (or waited for) there, as before. A making early that the
-/// host has no memory for is not kept: the drain tries again.
-fn made_ahead(hosted: &Arc<Hosted>) {
+/// Monotonic release-build telemetry counters for `larp-mips-textures`
+/// (exposed to `perflog` via [`early_stats`]).
+static EARLY_MADE_TOTAL: AtomicU64 = AtomicU64::new(0);
+static EARLY_HELD_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(mip_precreated, mip_early_held)` cumulative counters since startup.
+pub(crate) fn early_stats() -> (u64, u64) {
+    (EARLY_MADE_TOTAL.load(Relaxed), EARLY_HELD_TOTAL.load(Relaxed))
+}
+
+/// Dual-lane bounded queue feeding `larp-mips-textures`: `priority` (`for_loaded`
+/// / `loaded: true` textures, bypassing the streamed `EARLY_BYTES` VRAM cap) is
+/// always drained before `normal` (streamed mip textures). Holds `Weak<Hosted>`
+/// so released textures are never kept alive while waiting in the queue.
+struct EarlyQueue {
+    priority: VecDeque<std::sync::Weak<Hosted>>,
+    normal: VecDeque<std::sync::Weak<Hosted>>,
+    cap: usize,
+    stopped: bool,
+}
+
+impl EarlyQueue {
+    fn new(cap: usize) -> Self {
+        Self {
+            priority: VecDeque::new(),
+            normal: VecDeque::new(),
+            cap,
+            stopped: false,
+        }
+    }
+
+    fn push(&mut self, item: std::sync::Weak<Hosted>, priority: bool) -> Given {
+        if self.stopped {
+            return Given::Stopped;
+        }
+        let lane = if priority { &mut self.priority } else { &mut self.normal };
+        if lane.len() >= self.cap {
+            return Given::Full;
+        }
+        lane.push_back(item);
+        Given::Queued
+    }
+
+    fn pop(&mut self) -> Option<(std::sync::Weak<Hosted>, bool)> {
+        if let Some(w) = self.priority.pop_front() {
+            return Some((w, true));
+        }
+        self.normal.pop_front().map(|w| (w, false))
+    }
+}
+
+struct EarlyMaker {
+    shared: Arc<(Mutex<EarlyQueue>, std::sync::Condvar)>,
+    stop_said: std::sync::atomic::AtomicBool,
+}
+
+impl EarlyMaker {
+    fn start() -> Option<Self> {
+        let name = "larp-mips-textures";
+        let shared = Arc::new((Mutex::new(EarlyQueue::new(EARLY_MOST as usize)), std::sync::Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
+        let run = move || {
+            crate::host::background_thread();
+            larp_tracy::thread_name(name);
+            let mut panics = 0u64;
+            let (lock, ready) = &*worker_shared;
+            loop {
+                let (weak, priority) = {
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(next) = q.pop() {
+                            break next;
+                        }
+                        if q.stopped {
+                            return;
+                        }
+                        q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_early(weak, priority))).is_err() {
+                    panics += 1;
+                    if panics == 1 {
+                        tracing::error!("{name}: its work panicked; it goes on with the next (said once; counted)");
+                    }
+                    add(EARLY_PANICKED, 1);
+                }
+            }
+        };
+        match std::thread::Builder::new().name(name.into()).spawn(run) {
+            Ok(_) => Some(Self {
+                shared,
+                stop_said: Default::default(),
+            }),
+            Err(e) => {
+                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
+                None
+            }
+        }
+    }
+
+    fn give(&self, weak: std::sync::Weak<Hosted>, priority: bool) -> Given {
+        let (lock, ready) = &*self.shared;
+        let given = {
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.push(weak, priority)
+        };
+        match given {
+            Given::Queued => {
+                ready.notify_one();
+                Given::Queued
+            }
+            Given::Full => Given::Full,
+            Given::Stopped => {
+                if !self.stop_said.swap(true, Relaxed) {
+                    tracing::error!(
+                        "larp-mips-textures: its thread stopped: its work is left undone from here on (said once)"
+                    );
+                }
+                Given::Stopped
+            }
+        }
+    }
+}
+
+fn early_maker() -> Option<&'static EarlyMaker> {
+    static MAKER: OnceLock<Option<EarlyMaker>> = OnceLock::new();
+    MAKER.get_or_init(EarlyMaker::start).as_ref()
+}
+
+/// True when the dedicated `larp-mips-textures` background maker thread is
+/// running (starts it eagerly if not yet started).
+pub(crate) fn early_worker_active() -> bool {
+    early_maker().is_some()
+}
+
+fn made_ahead_in(hosted: &Arc<Hosted>, priority: bool) {
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
-    static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
-    let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
+    let given = early_maker().map_or(Given::Stopped, |maker| maker.give(Arc::downgrade(hosted), priority));
     if given != Given::Queued {
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
         hosted.not_given_early();
     }
 }
 
-/// Makes the texture of one given to [`made_ahead`], on its thread.
-fn make_early(hosted: Arc<Hosted>) {
+/// Has `hosted`'s host texture made ahead of the drain that records its
+/// upload (`Host::mips_send`), which would otherwise make it on the submit
+/// thread in the middle of recording its list: tens of microseconds each,
+/// thousands at once while the city streams in. Made on one CCD1-pinned thread
+/// of its own (`larp-mips-textures`), not here: the threads that detile reads
+/// are the storage threads, sixteen of them, and all making textures at once
+/// they wait on the allocator's lock (`crate::texheap`) about five times as
+/// long as one alone.
+///
+/// Each is given once via `Weak<Hosted>`, and at most [`EARLY_MOST`] wait in
+/// the queue; streamed textures stay bounded by `UNDRAINED`'s `EARLY_BYTES`
+/// VRAM cap while [`made_ahead_loaded`] uses the priority lane.
+pub(crate) fn made_ahead(hosted: &Arc<Hosted>) {
+    made_ahead_in(hosted, false);
+}
+
+/// Priority lane of [`made_ahead`] for `for_loaded` (`loaded: true`) district
+/// textures: drained ahead of normal streamed textures and bypasses the
+/// streamed `EARLY_BYTES` VRAM cap so urgent loaded textures are always
+/// pre-created off-thread.
+pub(crate) fn made_ahead_loaded(hosted: &Arc<Hosted>) {
+    made_ahead_in(hosted, true);
+}
+
+/// Makes the texture of one given to [`made_ahead`] / [`made_ahead_loaded`], on
+/// its thread.
+fn make_early(weak: std::sync::Weak<Hosted>, priority: bool) {
     use crate::texevents::MadeEarly;
-    // (Given once, the queue held one reference: one no change or op holds
-    // any more needs none.)
-    if Arc::strong_count(&hosted) <= 1 {
+    let Some(hosted) = weak.upgrade() else {
         add(EARLY_UNHELD, 1);
-        hosted.early_dealt_with();
         return;
-    }
-    // (As many, or as many bytes, made early wait for their drain already:
-    // the drain makes this one, as it would with none made early. Uses the
-    // cached layout estimate on `Hosted` to avoid an extra D3D12
-    // `GetResourceAllocationInfo` call. Only this thread adds to them: what it
-    // lets in stays within both.)
-    let room = crate::texevents::early_has_room(hosted.bytes_estimate(), EARLY_MOST, early_bytes_most());
-    if !room {
-        let full = crate::texevents::early_undrained().count >= EARLY_MOST;
-        add(if full { EARLY_HELD_BACK } else { EARLY_HELD_BYTES }, 1);
-        hosted.not_given_early();
-        return;
+    };
+    // Priority (`for_loaded`) textures bypass the streamed `EARLY_BYTES` cap so
+    // urgent district loads are never starved behind a large streamed backlog.
+    if !priority {
+        let room = crate::texevents::early_has_room(hosted.bytes_estimate(), EARLY_MOST, early_bytes_most());
+        if !room {
+            let full = crate::texevents::early_undrained().count >= EARLY_MOST;
+            add(if full { EARLY_HELD_BACK } else { EARLY_HELD_BYTES }, 1);
+            EARLY_HELD_TOTAL.fetch_add(1, Relaxed);
+            hosted.not_given_early();
+            return;
+        }
     }
     let made = hosted.make_early();
+    if made == MadeEarly::Made {
+        EARLY_MADE_TOTAL.fetch_add(1, Relaxed);
+    }
     add(
         match made {
             MadeEarly::Made => EARLY_MADE,
@@ -1686,10 +2197,10 @@ fn make_early(hosted: Arc<Hosted>) {
 }
 
 /// Textures that wait to be made early, or made early wait for their
-/// drain, at most ([`made_ahead`]): sized to absorb zone-transition bursts
-/// (up to ~2000-3000 textures) off the submit thread instead of falling back
-/// to synchronous `CreatePlacedResource` inside `Host::mips_send`.
-const EARLY_MOST: u64 = 2048;
+/// drain, at most ([`made_ahead`]): sized to absorb full district/zone bursts
+/// (up to 16,384 `Weak<Hosted>` entries) while `UNDRAINED`'s `EARLY_BYTES` cap
+/// keeps streamed VRAM bounded.
+const EARLY_MOST: u64 = 16384;
 
 /// Bytes of textures made early and waiting for their drain, at most
 /// ([`made_ahead`]): tiered by VRAM budget so 250+ MiB zone-load bursts stay
@@ -2138,8 +2649,10 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, mut c: Change) {
             store.release(name, &hosted);
             return;
         }
-        let deferrable = r.shown.is_some();
-        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new(), deferrable);
+        // Streamed mip handles (including first-residency `Kind::Whole` and
+        // `Kind::InPlace`) pace under `take_paced`; `texevents::hold`/`lookup`
+        // safely hold views while `sent == 0`.
+        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new(), true);
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
@@ -2191,8 +2704,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, mut c: Change) {
                 deferrable: false,
             });
         }
-        let deferrable = r.shown.is_some();
-        exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops, deferrable);
+        exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops, true);
         let hashes = kept_check().then(|| Arc::new(hashes));
         let indexed = match c.name {
             Some(name) if whole => store.enter(name, r.key, shape.clone(), &hosted, hashes.clone()).then_some(name),
@@ -2230,7 +2742,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, mut c: Change) {
     // Whether it will hold every piece of its levels, and their hashes.
     let mut whole = missing == 0;
     let mut hashes = std::mem::take(&mut c.hashes);
-    let mut ops = Vec::new();
+    let mut ops = std::mem::take(&mut c.pending_ops);
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
     if !kept.is_empty() {
         match &r.shown {
@@ -2280,8 +2792,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, mut c: Change) {
             }
         }
     }
-    let deferrable = r.shown.is_some();
-    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops, deferrable);
+    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops, true);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, shape.clone(), &hosted, hashes.clone()).then_some(name),
@@ -2318,6 +2829,11 @@ fn exchange(
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
+    if !deferrable {
+        URGENT_HINT.store(true, std::sync::atomic::Ordering::Release);
+    } else {
+        LAST_DEFERRED.fetch_add(1, Relaxed);
+    }
     queued.extend(ops);
 }
 
@@ -2594,6 +3110,33 @@ impl Store {
         let free = heaps.saturating_sub(taken) + going;
         let (max_drop, floor) = trim_plan(f.used, f.target(), f.reserve(), free);
         let mut dropped = 0u64;
+        if max_drop > 0 && self.kept_bytes > floor && f.used > f.target() && packer_on() {
+            // Over VRAM target: prioritize kept mips sitting in sparse blocks
+            // (oldest first) so D3D12MA can empty and release whole blocks.
+            let mut sparse_since = Vec::new();
+            let mut planned = 0u64;
+            let budget = max_drop.min(self.kept_bytes.saturating_sub(floor));
+            for (&since, &name) in &self.kept {
+                if planned >= budget {
+                    break;
+                }
+                if let Some(s) = self.by_name.get(&name)
+                    && let Some(w) = s.hosted.made().and_then(|t| crate::texheap::where_is(t, false))
+                    && is_sparse_heap(w.used, w.size, true)
+                {
+                    sparse_since.push(since);
+                    planned = planned.saturating_add(s.bytes);
+                }
+            }
+            for since in sparse_since {
+                if dropped >= max_drop || self.kept_bytes <= floor {
+                    break;
+                }
+                if let Some(bytes) = self.drop_kept(frame, since) {
+                    dropped += bytes;
+                }
+            }
+        }
         while dropped < max_drop && self.kept_bytes > floor {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             dropped += bytes;
@@ -2608,10 +3151,9 @@ impl Store {
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+    /// Drops the kept texture with key `since` from the store (counted).
+    fn drop_kept(&mut self, frame: u64, since: u64) -> Option<u64> {
+        let name = self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -2620,6 +3162,13 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
+    }
+
+    /// The least recently kept texture leaves the store (counted): its
+    /// bytes, none with nothing kept.
+    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+        let since = *self.kept.keys().next()?;
+        self.drop_kept(frame, since)
     }
 }
 
@@ -2658,18 +3207,26 @@ const TRIM_GENTLE_FRAME: u64 = 64 << 20;
 const TRIM_UNDER_TARGET_FLOOR: u64 = 64 << 20;
 
 /// Returns `(max_drop_bytes, kept_floor_bytes)` for one [`Store::trim`] pass.
-/// Caps the requested free space at `reserve` so overshoot from non-streamed
-/// pools cannot turn into an unreachable ask that empties the cache every frame.
+/// - Under/at target (`used <= target`): trims gently at most 64 MiB/frame down
+///   to a 64 MiB floor only while texheap free space is below the requested ask.
+/// - Over target (`used > target`): when texheap free space is below `reserve`,
+///   evicts `reserve - free_with_going` down to floor 0; when texheap already
+///   holds `>= reserve` fragmented free space, still evicts up to 64 MiB/frame
+///   down to a 64 MiB kept floor so kept mips do not permanently pin sparse
+///   blocks while VRAM remains over target.
 fn trim_plan(used: u64, target: u64, reserve: u64, free_with_going: u64) -> (u64, u64) {
-    let asked = used.saturating_add(reserve).saturating_sub(target).min(reserve);
-    if asked == 0 || free_with_going >= asked {
-        return (0, 0);
-    }
-    let shortfall = asked - free_with_going;
     if used <= target {
+        let asked = used.saturating_add(reserve).saturating_sub(target).min(reserve);
+        if asked == 0 || free_with_going >= asked {
+            return (0, 0);
+        }
+        let shortfall = asked - free_with_going;
         (shortfall.min(TRIM_GENTLE_FRAME), TRIM_UNDER_TARGET_FLOOR)
+    } else if free_with_going < reserve {
+        (reserve - free_with_going, 0)
     } else {
-        (shortfall, 0)
+        let over = used - target;
+        (over.min(TRIM_GENTLE_FRAME), TRIM_UNDER_TARGET_FLOOR)
     }
 }
 
@@ -2693,13 +3250,22 @@ mod trim_plan_tests {
     }
 
     #[test]
-    fn over_target_trim_caps_ask_at_reserve_and_drops_floor() {
+    fn over_target_trim_unblocks_pinned_sparse_blocks_while_preserving_floor() {
         let target = 10_360 << 20;
         let reserve = 256 << 20;
-        // 800 MiB over target: ask is capped at reserve (256 MiB), floor drops to 0.
+        // 800 MiB over target with low free space (100 MiB < 256 MiB): drop shortfall to floor 0.
         assert_eq!(trim_plan(11_160 << 20, target, reserve, 100 << 20), (156 << 20, 0));
-        // Already have >= reserve free in texheap: no pointless eviction.
-        assert_eq!(trim_plan(11_160 << 20, target, reserve, 260 << 20), (0, 0));
+        // 800 MiB over target even with >= reserve free in texheap (260 MiB):
+        // still evicts up to 64 MiB/frame down to 64 MiB floor to unpin sparse blocks!
+        assert_eq!(
+            trim_plan(11_160 << 20, target, reserve, 260 << 20),
+            (TRIM_GENTLE_FRAME, TRIM_UNDER_TARGET_FLOOR)
+        );
+        // Small overshoot (20 MiB over target) with ample free space: capped to overshoot (20 MiB), floor 64 MiB.
+        assert_eq!(
+            trim_plan(target + (20 << 20), target, reserve, 350 << 20),
+            (20 << 20, TRIM_UNDER_TARGET_FLOOR)
+        );
     }
 }
 
@@ -2854,28 +3420,43 @@ pub(crate) fn moves() -> [u64; 5] {
     std::array::from_fn(|i| MOVES[i].load(Relaxed))
 }
 
-/// Lock-free quiet gate for [`compact`]: returns false whenever any mip change
-/// is open (`open_changes > 0`) or fewer than `quiet_ms` milliseconds have
-/// passed since open changes were last seen.
-fn packer_is_quiet(open_changes: usize, busy_at_ms: &AtomicU64, now_ms: u64, quiet_ms: u64) -> bool {
-    if open_changes > 0 {
+/// Lock-free quiet gate for [`compact`]:
+/// - When `max_open == 0` (normal headroom): requires `open_changes == 0` and
+///   at least `quiet_ms` milliseconds elapsed since open changes were last seen.
+/// - When `max_open > 0` (VRAM or fragmentation pressure: `over_target ||
+///   stream_free > 256 MiB`, allowing `OPEN_CHANGES <= 16`): proceeds whenever
+///   `open_changes <= max_open` (safe because `compact()` skips handles with
+///   open changes and re-verifies under lock at swap), pausing only during
+///   large streaming waves (`open_changes > max_open`).
+fn packer_is_quiet(
+    open_changes: usize,
+    busy_at_ms: &AtomicU64,
+    now_ms: u64,
+    quiet_ms: u64,
+    max_open: usize,
+) -> bool {
+    if open_changes > max_open {
         busy_at_ms.fetch_max(now_ms.saturating_add(1), Relaxed);
         return false;
+    }
+    if max_open > 0 {
+        return true;
     }
     let last = busy_at_ms.load(Relaxed);
     last == 0 || now_ms.saturating_sub(last - 1) >= quiet_ms
 }
 
-/// Sparse heap fill threshold for [`compact`]: `<= 30%` under normal VRAM
-/// headroom, relaxed to `<= 40%` only when at or above VRAM target.
-fn is_sparse_heap(used: u64, size: u64, over_target: bool) -> bool {
+/// Sparse heap fill threshold for [`compact`]: `<= 35%` under normal VRAM
+/// headroom, relaxed to `<= 45%` when at/above VRAM target or when streamed
+/// heap free space exceeds 384 MiB (prevents 32 MiB block churn).
+fn is_sparse_heap(used: u64, size: u64, pressured: bool) -> bool {
     if size == 0 {
         return false;
     }
-    if over_target {
-        used.saturating_mul(10) <= size.saturating_mul(4)
+    if pressured {
+        used.saturating_mul(100) <= size.saturating_mul(45)
     } else {
-        used.saturating_mul(10) <= size.saturating_mul(3)
+        used.saturating_mul(100) <= size.saturating_mul(35)
     }
 }
 
@@ -2920,24 +3501,33 @@ fn emptiable_heaps(candidates: &[(u64, u64, u64)], kept: &[(u64, u64, u64)]) -> 
 /// leave its heap with nothing else ([`emptied`]): then the heap goes.
 pub(crate) fn compact(most: u64) {
     use crate::texheap::{strict, where_is};
-    /// The most candidates a call tries.
-    const TRIES: usize = 8;
-    /// Single-pass compaction burst cap (8 MiB) so one frame never absorbs 32-64 MiB.
+    /// The most candidates a call tries (normal / under pressure).
+    const TRIES: usize = 6;
+    const TRIES_PRESSURE: usize = 10;
+    /// Single-pass compaction burst cap (normal 8 MiB, pressured 12 MiB);
+    /// `take_paced_frame` keeps per-frame GPU copy bursts smooth.
     const MAX_PASS_BYTES: u64 = 8 << 20;
-    const QUIET_MS: u64 = 2_000;
+    const MAX_PASS_BYTES_PRESSURE: u64 = 12 << 20;
+    const QUIET_MS: u64 = 1_000;
+    const PRESSURE_MAX_OPEN_CHANGES: usize = 4;
     /// Where the last pass stopped in its sorted candidates: the next one
     /// starts after it ([`pass`]).
     static CURSOR: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    let stream_free = crate::texheap::bytes().map_or(0, |[heaps, taken]| heaps.saturating_sub(taken));
+    let over_target = crate::cardmem::last_figures().is_some_and(|f| f.used >= f.target());
+    let max_open = if over_target { PRESSURE_MAX_OPEN_CHANGES } else { 0 };
     // 0. Lock-free quiet check BEFORE acquiring `MIPS` or cloning any `Arc<Hosted>`.
-    if !packer_is_quiet(OPEN_CHANGES.load(Relaxed), &BUSY_AT_MS, crate::host::now_ms(), QUIET_MS) {
+    if !packer_is_quiet(OPEN_CHANGES.load(Relaxed), &BUSY_AT_MS, crate::host::now_ms(), QUIET_MS, max_open) {
         return;
     }
-    let most = most.min(MAX_PASS_BYTES);
+    let under_pressure = over_target || stream_free > 384 << 20;
+    let max_pass_bytes = if under_pressure { MAX_PASS_BYTES_PRESSURE } else { MAX_PASS_BYTES };
+    let tries = if under_pressure { TRIES_PRESSURE } else { TRIES };
+    let most = most.min(max_pass_bytes);
     if most == 0 {
         return;
     }
-    let over_target = crate::cardmem::last_figures().is_some_and(|f| f.used >= f.target());
-    let sparse = |w: &crate::texheap::Where| is_sparse_heap(w.used, w.size, over_target);
+    let sparse = |w: &crate::texheap::Where| w.pool != 3 && is_sparse_heap(w.used, w.size, under_pressure);
     // 1. Under the lock: kept textures, and the handles that may move.
     let (kept, candidates) = with_mips(|m| {
         let kept: Vec<(u64, Name, Arc<Hosted>)> =
@@ -3001,7 +3591,7 @@ pub(crate) fn compact(most: u64) {
     // remainder of the pass.
     let mut failed_in_pool: [Vec<(u64, u64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let from_key = *CURSOR.lock().unwrap_or_else(|e| e.into_inner());
-    let next = pass(&picks, from_key, TRIES, most, |&(_, handle), (old, initial_w)| {
+    let next = pass(&picks, from_key, tries, most, |&(_, handle), (old, initial_w)| {
         let init_pool = usize::try_from(initial_w.pool).ok().filter(|&p| p < 3);
         if let Some(p) = init_pool
             && failed_in_pool[p].iter().any(|&(fail_len, fail_used)| initial_w.len >= fail_len && initial_w.used >= fail_used)
@@ -3294,33 +3884,47 @@ pub(crate) fn packer_on() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_TEX_COMPACT").as_deref() == Ok("1"))
 }
 
-/// How many bytes the texture packer should compact this second given `free`
+/// How many bytes the texture packer should compact this tick given `free`
 /// bytes in streamed texture heaps and the latest VRAM `figures`.
-/// - Comfortably below target (`used + 256 MiB < target`): skip packing unless
-///   free heap space exceeds 768 MiB, in which case pack gently (`8 MiB/s`).
-/// - Approaching target (`used + 256 MiB >= target && used < target`):
-///   compact up to `8 MiB/s` while `free > 192 MiB`.
-/// - At or above target (`used >= target`): compact up to `8 MiB/s` while
-///   `free > 128 MiB`.
+/// - Comfortably below target (`used + 512 MiB < target`): completely silent
+///   up to 384 MiB free, `8 MiB` above 384 MiB (eliminates idle compaction
+///   churn when VRAM has ample headroom).
+/// - Approaching target (`used + 512 MiB >= target && used < target`):
+///   `8 MiB` above 256 MiB free.
+/// - At or above target (`used >= target`): `8 MiB` above 192 MiB free,
+///   `12 MiB` above 384 MiB free.
 fn packer_budget(free: u64, figures: Option<crate::cardmem::Figures>) -> u64 {
     const PASS_CAP: u64 = 8 << 20;
+    const PRESSURE_PASS_CAP: u64 = 12 << 20;
     let Some(f) = figures else {
-        return if free > 192 << 20 { PASS_CAP } else { 0 };
+        return if free > 256 << 20 { PASS_CAP } else { 0 };
     };
     let target = f.target();
     if f.used >= target {
-        if free > 128 << 20 { PASS_CAP } else { 0 }
-    } else if f.used.saturating_add(256 << 20) >= target {
-        if free > 192 << 20 { PASS_CAP } else { 0 }
-    } else if free > 768 << 20 {
+        if free > 384 << 20 {
+            PRESSURE_PASS_CAP
+        } else if free > 192 << 20 {
+            PASS_CAP
+        } else {
+            0
+        }
+    } else if f.used.saturating_add(512 << 20) >= target {
+        if free > 256 << 20 { PASS_CAP } else { 0 }
+    } else if free > 384 << 20 {
         PASS_CAP
     } else {
         0
     }
 }
 
+/// Packer sleep interval between passes: `750 ms` when fragmented free space
+/// exceeds 512 MiB, else `1_000 ms`.
+fn packer_sleep_ms(free: u64) -> u64 {
+    if free > 512 << 20 { 750 } else { 1_000 }
+}
+
 /// Starts the thread that packs the streamed textures' heaps ([`compact`])
-/// once a second when VRAM headroom and heap fragmentation warrant it
+/// periodically when VRAM headroom and heap fragmentation warrant it
 /// ([`packer_budget`]); once a run. Opt-in until measured on more cards:
 /// `LARP_TEX_COMPACT=1`.
 pub(crate) fn packer() {
@@ -3332,27 +3936,36 @@ pub(crate) fn packer() {
         tracing::info!("texture packer: on, VRAM-gated, pooled textures placed best fit (LARP_TEX_COMPACT=1)");
         let spawned = std::thread::Builder::new().name("larp texture packer".into()).spawn(|| {
             let mut said = [0u64; 5];
-            for second in 1u64.. {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                if let Some([heaps, taken]) = crate::texheap::bytes() {
-                    let free = heaps.saturating_sub(taken);
+            let mut last_log_ms = crate::host::now_ms();
+            let mut sleep_ms = 1_000u64;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                sleep_ms = 1_000;
+                let (used, total) = crate::texheap::movable_bytes();
+                if total > 0 {
+                    let free = total.saturating_sub(used);
                     let budget = packer_budget(free, crate::cardmem::last_figures());
                     if budget > 0 {
                         compact(budget);
                     }
+                    sleep_ms = packer_sleep_ms(free);
                 }
                 // A line a minute while it moves.
-                let now = moves();
-                if second % 60 == 0 && now != said {
-                    said = now;
-                    tracing::info!(
-                        moved = now[0],
-                        moved_mb = now[1] >> 20,
-                        no_room = now[2],
-                        skipped_no_fuller = now[3],
-                        thrown_away = now[4],
-                        "texture packer: streamed textures moved out of under-half-full heaps since the start"
-                    );
+                let now_ms = crate::host::now_ms();
+                if now_ms.saturating_sub(last_log_ms) >= 60_000 {
+                    last_log_ms = now_ms;
+                    let now = moves();
+                    if now != said {
+                        said = now;
+                        tracing::info!(
+                            moved = now[0],
+                            moved_mb = now[1] >> 20,
+                            no_room = now[2],
+                            skipped_no_fuller = now[3],
+                            thrown_away = now[4],
+                            "texture packer: streamed textures moved out of sparse heaps since the start"
+                        );
+                    }
                 }
             }
         });
@@ -3597,7 +4210,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
             if d.upload.is_some() || !d.gpu.is_empty() {
-                made_ahead(hosted);
+                made_ahead_loaded(hosted);
             }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
@@ -3644,6 +4257,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             *h = handle;
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
+            URGENT_HINT.store(true, std::sync::atomic::Ordering::Release);
             queued.extend(ops);
         }
         handle
@@ -3880,17 +4494,22 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// The drain sent the uploads queued ahead of `handle`'s exchange
-/// (`Host::mips_send`, after its list is on the graphics queue): a loaded
-/// handle's levels are read on the card from here on ([`level_image`]),
-/// and its upload memory goes.
-pub(crate) fn sent(handle: u64) {
+/// Marks all loaded handles in `handles` as sent under a single [`MIPS`] mutex
+/// lock (`Host::mips_send`, after its list is on the graphics queue): a loaded
+/// handle's levels are read on the card from here on ([`level_image`]), and its
+/// upload memory goes.
+pub(crate) fn sent_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
-            l.unsent = None;
-            l.sent = true;
+        for &handle in handles {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.unsent = None;
+                l.sent = true;
+            }
         }
     });
 }
@@ -3959,7 +4578,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             // SAFETY: the cloned resource keeps the mapping alive even if
             // the handle is sent or released. The footprints name an
             // immutable upload cut; the drain can read it concurrently.
-            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+            let bytes = unsafe { tight_upload(base, &plan.parts, plan.rows, plan.row_bytes) };
             drop(buffer);
             add(IMAGES_UPLOAD, 1);
             return Some(plan.image(bytes));
@@ -4114,6 +4733,76 @@ fn upload_footprints(
     Ok(())
 }
 
+/// Packs unsent rows directly from the write-combined upload mapping.
+///
+/// # Safety
+/// `base` holds every footprint in `parts`, the rows are immutable for the
+/// duration of the read, and the upload producer's writes are ordered before
+/// this call.
+unsafe fn tight_upload(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    if row_bytes >= 32
+        && std::arch::is_x86_feature_detected!("avx2")
+        && parts.iter().all(|(_, f)| {
+            base.wrapping_add(f.Offset as usize).addr().is_multiple_of(32)
+                && f.Footprint.RowPitch.is_multiple_of(32)
+        })
+    {
+        // SAFETY: AVX2 is available and every row starts on a 32-byte boundary.
+        return unsafe { tight_upload_avx2(base, parts, rows, row_bytes) };
+    }
+    // SAFETY: the caller guarantees every footprint is mapped and immutable.
+    unsafe { tight(base, parts, rows, row_bytes) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tight_upload_avx2(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    use std::arch::x86_64::{_mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+
+    let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+    let capacity = parts
+        .iter()
+        .map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes)
+        .sum();
+    let mut out = Vec::with_capacity(capacity);
+
+    // SAFETY: the MIPS lock hand-off orders the producer's writes; MFENCE
+    // drains pending write-combined stores before MOVNTDQA reads them.
+    // Each aligned vector stays within its row; the scalar tail completes it.
+    unsafe {
+        _mm_mfence();
+        for (_, f) in parts {
+            let pitch = f.Footprint.RowPitch as usize;
+            for row in 0..f.Footprint.Depth as usize * rows {
+                let src = base.add(f.Offset as usize + row * pitch);
+                let end = row_bytes - row_bytes % 32;
+                let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+                for at in (0..end).step_by(32) {
+                    _mm256_storeu_si256(
+                        dst.add(at).cast(),
+                        _mm256_stream_load_si256(src.add(at).cast()),
+                    );
+                }
+                std::ptr::copy_nonoverlapping(src.add(end), dst.add(end), row_bytes - end);
+                out.set_len(out.len() + row_bytes);
+            }
+        }
+        _mm_mfence();
+    }
+    out
+}
+
 /// The pieces `parts` (footprints from `base`) as one plain image: per
 /// piece, per depth slice, `rows` rows of `row_bytes`.
 ///
@@ -4131,6 +4820,62 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+#[cfg(test)]
+mod upload_row_tests {
+    use super::*;
+
+    #[test]
+    fn upload_rows_keep_slice_order_and_exclude_padding() {
+        #[repr(align(32))]
+        struct Mapped([u8; 512]);
+        let mapped = Mapped(std::array::from_fn(|i| (i ^ (i >> 4)) as u8));
+        for (offset, pitch) in [(32, 96), (33, 96), (32, 97)] {
+            let footprint = |at| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: at as u64,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    RowPitch: pitch as u32,
+                    Depth: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let parts = [(5, footprint(256 + offset)), (1, footprint(offset))];
+            for width in [31, 32, 49, 64, 81] {
+                // SAFETY: both footprints hold two rows wholly inside the mapping.
+                let got = unsafe { tight_upload(mapped.0.as_ptr(), &parts, 1, width) };
+                let expected: Vec<_> = [
+                    256 + offset,
+                    256 + offset + pitch,
+                    offset,
+                    offset + pitch,
+                ]
+                .into_iter()
+                .flat_map(|at| {
+                    let at = at as usize;
+                    mapped.0[at..at + width as usize].iter().copied()
+                })
+                .collect();
+                assert_eq!(
+                    got,
+                    expected,
+                    "offset={offset}, pitch={pitch}, width={width}"
+                );
+
+                #[cfg(target_arch = "x86_64")]
+                if offset == 32
+                    && pitch == 96
+                    && width == 81
+                    && std::arch::is_x86_feature_detected!("avx2")
+                {
+                    // SAFETY: the CPU supports AVX2 and the mapped rows are 32-byte aligned.
+                    let avx2 = unsafe { tight_upload_avx2(mapped.0.as_ptr(), &parts, 1, width) };
+                    assert_eq!(avx2, expected);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4522,29 +5267,37 @@ mod round3_tests {
         let near = crate::cardmem::Figures { budget, system: budget, used: 10_500 << 20 };
         let over = crate::cardmem::Figures { budget, system: budget, used: 10_800 << 20 };
 
-        // Comfortably below target (`used + 256 MiB < target`): silent up to 768 MiB free, 8 MiB/s above.
+        // Comfortably below target (`used + 512 MiB < target`): silent up to 384 MiB free,
+        // 8 MiB above 384 MiB.
         assert_eq!(packer_budget(300 << 20, Some(comfortable)), 0);
-        assert_eq!(packer_budget(768 << 20, Some(comfortable)), 0);
-        assert_eq!(packer_budget(769 << 20, Some(comfortable)), 8 << 20);
+        assert_eq!(packer_budget(384 << 20, Some(comfortable)), 0);
+        assert_eq!(packer_budget(385 << 20, Some(comfortable)), 8 << 20);
 
-        // Within 256 MiB of target: 8 MiB/s once free > 192 MiB.
-        assert_eq!(packer_budget(192 << 20, Some(near)), 0);
-        assert_eq!(packer_budget(200 << 20, Some(near)), 8 << 20);
+        // Within 512 MiB of target: silent up to 256 MiB free, 8 MiB above 256 MiB.
+        assert_eq!(packer_budget(256 << 20, Some(near)), 0);
+        assert_eq!(packer_budget(257 << 20, Some(near)), 8 << 20);
+        assert_eq!(packer_budget(400 << 20, Some(near)), 8 << 20);
 
-        // At or above target: 8 MiB/s once free > 128 MiB.
-        assert_eq!(packer_budget(128 << 20, Some(over)), 0);
-        assert_eq!(packer_budget(140 << 20, Some(over)), 8 << 20);
+        // At or above target: silent up to 192 MiB, 8 MiB above 192 MiB, 12 MiB above 384 MiB.
+        assert_eq!(packer_budget(192 << 20, Some(over)), 0);
+        assert_eq!(packer_budget(200 << 20, Some(over)), 8 << 20);
+        assert_eq!(packer_budget(384 << 20, Some(over)), 8 << 20);
+        assert_eq!(packer_budget(385 << 20, Some(over)), 12 << 20);
 
-        // No DXGI figures yet: fallback (> 192 MiB -> 8 MiB/s).
-        assert_eq!(packer_budget(192 << 20, None), 0);
-        assert_eq!(packer_budget(200 << 20, None), 8 << 20);
+        // No DXGI figures yet: fallback (> 256 MiB -> 8 MiB).
+        assert_eq!(packer_budget(256 << 20, None), 0);
+        assert_eq!(packer_budget(257 << 20, None), 8 << 20);
+
+        // Sleep cadence scales down to 750 ms only when fragmented free space exceeds 512 MiB.
+        assert_eq!(packer_sleep_ms(512 << 20), 1_000);
+        assert_eq!(packer_sleep_ms(513 << 20), 750);
     }
 
     #[test]
     fn memory_pool_recycles_and_trims_under_cap() {
         let mut pool = MemoryPool::new();
-        let a = vec![0u8; 2 << 20].into_boxed_slice().into_vec();
-        let b = vec![0u8; 4 << 20].into_boxed_slice().into_vec();
+        let a = Vec::<std::mem::MaybeUninit<u8>>::with_capacity(2 << 20);
+        let b = Vec::<std::mem::MaybeUninit<u8>>::with_capacity(4 << 20);
         assert!(pool.put(a, 1_000).is_empty());
         assert!(pool.put(b, 2_000).is_empty());
         assert_eq!(pool.bytes, 6 << 20);
@@ -4562,11 +5315,26 @@ mod round3_tests {
         assert_eq!(evicted[0].capacity(), 4 << 20);
         assert_eq!(pool.bytes, 2 << 20);
 
-        // Pool enforces MEMORY_POOL_MAX_BYTES cap by evicting oldest buffers.
-        for i in 0..5u64 {
-            let big = vec![0u8; 32 << 20].into_boxed_slice().into_vec();
+        // Pool enforces MEMORY_POOL_MAX_BYTES (192 MiB) cap by evicting oldest buffers.
+        for i in 0..8u64 {
+            let big = Vec::<std::mem::MaybeUninit<u8>>::with_capacity(32 << 20);
             let _ = pool.put(big, 10_000 + i * 100);
             assert!(pool.bytes <= MEMORY_POOL_MAX_BYTES);
+        }
+
+        // Uninitialized Memory::pooled buffer accepts full write and reads back exact bytes.
+        let mem = Memory::pooled(4096);
+        assert_eq!(mem.len, 4096);
+        assert!(mem.cap >= 4096);
+        // SAFETY: `mem.at` points to `mem.len` writable bytes; every byte is written before `bytes()`.
+        unsafe {
+            for i in 0..mem.len {
+                mem.at.add(i).write((i as u8).wrapping_mul(37).wrapping_add(11));
+            }
+            let slice = mem.bytes();
+            assert_eq!(slice.len(), 4096);
+            assert_eq!(slice[0], 11);
+            assert_eq!(slice[4095], (4095usize as u8).wrapping_mul(37).wrapping_add(11));
         }
     }
 
@@ -4621,35 +5389,45 @@ mod round4_tests {
     fn take_paced_drains_urgent_immediately_and_paces_deferrable() {
         let mb = 1u64 << 20;
         let items = vec![
-            // Group 0: urgent loaded handle (H1, tex 101)
-            PaceItem { target: 101, copy_from: None, shows_handle: None, urgent: false, bytes: 4 * mb },
-            PaceItem { target: 101, copy_from: None, shows_handle: Some(1), urgent: true, bytes: 0 },
-            // Group 1: deferrable upgrade (H2, tex 102, 6 MiB)
-            PaceItem { target: 102, copy_from: None, shows_handle: None, urgent: false, bytes: 6 * mb },
-            PaceItem { target: 102, copy_from: None, shows_handle: Some(2), urgent: false, bytes: 0 },
-            // Group 2: deferrable upgrade (H3, tex 103, 6 MiB)
-            PaceItem { target: 103, copy_from: None, shows_handle: None, urgent: false, bytes: 6 * mb },
-            PaceItem { target: 103, copy_from: None, shows_handle: Some(3), urgent: false, bytes: 0 },
-            // Group 3: GpuUpload change on already-resident H4 (tex 104) -> urgent so scratch frees!
-            PaceItem { target: 104, copy_from: None, shows_handle: None, urgent: true, bytes: 2 * mb },
-            PaceItem { target: 104, copy_from: None, shows_handle: Some(4), urgent: false, bytes: 0 },
-            // Orphan incomplete Upload (tex 105, no Shows yet) -> urgent!
-            PaceItem { target: 105, copy_from: None, shows_handle: None, urgent: false, bytes: 1 * mb },
+            // Group 0: strictly urgent loaded handle (H1, tex 101)
+            PaceItem { target: 101, copy_from: None, shows_handle: None, urgent: false, gpu_priority: false, bytes: 4 * mb },
+            PaceItem { target: 101, copy_from: None, shows_handle: Some(1), urgent: true, gpu_priority: false, bytes: 0 },
+            // Group 1: deferrable streamed mip (H2, tex 102, 6 MiB)
+            PaceItem { target: 102, copy_from: None, shows_handle: None, urgent: false, gpu_priority: false, bytes: 6 * mb },
+            PaceItem { target: 102, copy_from: None, shows_handle: Some(2), urgent: false, gpu_priority: false, bytes: 0 },
+            // Group 2: deferrable streamed mip (H3, tex 103, 6 MiB)
+            PaceItem { target: 103, copy_from: None, shows_handle: None, urgent: false, gpu_priority: false, bytes: 6 * mb },
+            PaceItem { target: 103, copy_from: None, shows_handle: Some(3), urgent: false, gpu_priority: false, bytes: 0 },
+            // Group 3: GpuUpload change on H4 (tex 104, 2 MiB) -> prioritized ahead of CPU uploads within budget!
+            PaceItem { target: 104, copy_from: None, shows_handle: None, urgent: false, gpu_priority: true, bytes: 2 * mb },
+            PaceItem { target: 104, copy_from: None, shows_handle: Some(4), urgent: false, gpu_priority: false, bytes: 0 },
+            // Orphan incomplete Upload (tex 105, no Shows yet) -> strictly urgent!
+            PaceItem { target: 105, copy_from: None, shows_handle: None, urgent: false, gpu_priority: false, bytes: 1 * mb },
         ];
-        // Budget 0: only urgent groups (0, 3, orphan) drain; deferrable groups 1 & 2 stay deferred.
+        // Budget 0: only strictly urgent groups (loaded H1, orphan) drain; deferrable & GpuUpload stay deferred.
         let (mask0, rem0) = select_paced(&items, 0, 0);
-        assert_eq!(mask0, vec![true, true, false, false, false, false, true, true, true]);
-        assert_eq!(rem0, 2);
+        assert_eq!(mask0, vec![true, true, false, false, false, false, false, false, true]);
+        assert_eq!(rem0, 3);
 
-        // Budget (4 changes, 8 MiB): Group 1 (6 MiB) fits, Group 2 (+6 = 12 MiB > 8 MiB) defers.
+        // Budget (4 changes, 8 MiB): GpuUpload H4 (2 MiB) takes priority first, then Group 1 (6 MiB, total 8 MiB) fits,
+        // Group 2 (+6 = 14 MiB > 8 MiB) defers.
         let (mask1, rem1) = select_paced(&items, 4, 8 * mb);
         assert_eq!(mask1, vec![true, true, true, true, false, false, true, true, true]);
         assert_eq!(rem1, 1);
 
-        // Oversized single deferrable change (6 MiB > 2 MiB budget) still makes forward progress.
+        // Tight budget (4 changes, 2 MiB): GpuUpload H4 (2 MiB) drains first; CPU Groups 1 & 2 (6 MiB each) defer!
         let (mask2, rem2) = select_paced(&items, 4, 2 * mb);
-        assert_eq!(mask2, vec![true, true, true, true, false, false, true, true, true]);
-        assert_eq!(rem2, 1);
+        assert_eq!(mask2, vec![true, true, false, false, false, false, true, true, true]);
+        assert_eq!(rem2, 2);
+
+        // Oversized single deferrable change (no GpuUpload): still makes forward progress when budget > 0.
+        let single_big = vec![
+            PaceItem { target: 102, copy_from: None, shows_handle: None, urgent: false, gpu_priority: false, bytes: 6 * mb },
+            PaceItem { target: 102, copy_from: None, shows_handle: Some(2), urgent: false, gpu_priority: false, bytes: 0 },
+        ];
+        let (mask3, rem3) = select_paced(&single_big, 4, 2 * mb);
+        assert_eq!(mask3, vec![true, true]);
+        assert_eq!(rem3, 0);
     }
 
     #[test]
@@ -4658,31 +5436,40 @@ mod round4_tests {
         // Interleaved multi-buffer Upload for B (Change 2 on H1) arrives BEFORE Change 1 (A on H1),
         // followed by Copy(A -> B) + Shows(H1, B), plus a derived Copy(B -> C) on H2.
         let items = vec![
-            PaceItem { target: 202, copy_from: None, shows_handle: None, urgent: false, bytes: 2 * mb }, // Upload(B)
-            PaceItem { target: 201, copy_from: Some(200), shows_handle: None, urgent: false, bytes: 4 * mb }, // Copy(Old->A)
-            PaceItem { target: 201, copy_from: None, shows_handle: Some(10), urgent: false, bytes: 0 }, // Shows(H1, A)
-            PaceItem { target: 202, copy_from: Some(201), shows_handle: None, urgent: false, bytes: 2 * mb }, // Copy(A->B)
-            PaceItem { target: 202, copy_from: None, shows_handle: Some(10), urgent: false, bytes: 0 }, // Shows(H1, B)
-            PaceItem { target: 203, copy_from: Some(202), shows_handle: None, urgent: false, bytes: 1 * mb }, // Copy(B->C)
-            PaceItem { target: 203, copy_from: None, shows_handle: Some(11), urgent: false, bytes: 0 }, // Shows(H2, C)
+            PaceItem { target: 202, copy_from: None, shows_handle: None, urgent: false, gpu_priority: false, bytes: 2 * mb }, // Upload(B)
+            PaceItem { target: 201, copy_from: Some(200), shows_handle: None, urgent: false, gpu_priority: false, bytes: 4 * mb }, // Copy(Old->A)
+            PaceItem { target: 201, copy_from: None, shows_handle: Some(10), urgent: false, gpu_priority: false, bytes: 0 }, // Shows(H1, A)
+            PaceItem { target: 202, copy_from: Some(201), shows_handle: None, urgent: false, gpu_priority: false, bytes: 2 * mb }, // Copy(A->B)
+            PaceItem { target: 202, copy_from: None, shows_handle: Some(10), urgent: false, gpu_priority: false, bytes: 0 }, // Shows(H1, B)
+            PaceItem { target: 203, copy_from: Some(202), shows_handle: None, urgent: false, gpu_priority: false, bytes: 1 * mb }, // Copy(B->C)
+            PaceItem { target: 203, copy_from: None, shows_handle: Some(11), urgent: false, gpu_priority: false, bytes: 0 }, // Shows(H2, C)
         ];
         // Cap 1 change: takes ALL of A (indices 1, 2) and defers ALL of B (0, 3, 4) and dependent C (5, 6)!
         let (mask, rem) = select_paced(&items, 1, 16 * mb);
         assert_eq!(mask, vec![false, true, true, false, false, false, false]);
         assert_eq!(rem, 2);
 
-        // Reverse urgency propagation: if H2's C is first-residency (urgent), A and B must pull in too!
+        // Reverse urgency propagation: if H2's C is strictly urgent, A and B must pull in too!
         let mut items_urgent = items.clone();
         items_urgent[6].urgent = true;
         let (mask_u, rem_u) = select_paced(&items_urgent, 0, 0);
         assert_eq!(mask_u, vec![true; 7]);
         assert_eq!(rem_u, 0);
 
+        // GpuUpload priority respects transitive dependencies: if B has GpuUpload, it pulls in A together
+        // (costing 2 changes, 8 MiB) rather than draining B ahead of A!
+        let mut items_gpu = items.clone();
+        items_gpu[0].gpu_priority = true;
+        // Budget 2 changes / 10 MiB -> pulls A + B (indices 0..=4), defers C (5, 6).
+        let (mask_g, rem_g) = select_paced(&items_gpu, 2, 10 * mb);
+        assert_eq!(mask_g, vec![true, true, true, true, true, false, false]);
+        assert_eq!(rem_g, 1);
+
         // Transitive dependency: if A (H1) is deferred because budget=0, later reshow of A on urgent H3 pulls A in.
         let reshow_items = vec![
-            PaceItem { target: 301, copy_from: None, shows_handle: None, urgent: false, bytes: 4 * mb },
-            PaceItem { target: 301, copy_from: None, shows_handle: Some(20), urgent: false, bytes: 0 },
-            PaceItem { target: 301, copy_from: None, shows_handle: Some(21), urgent: true, bytes: 0 },
+            PaceItem { target: 301, copy_from: None, shows_handle: None, urgent: false, gpu_priority: false, bytes: 4 * mb },
+            PaceItem { target: 301, copy_from: None, shows_handle: Some(20), urgent: false, gpu_priority: false, bytes: 0 },
+            PaceItem { target: 301, copy_from: None, shows_handle: Some(21), urgent: true, gpu_priority: false, bytes: 0 },
         ];
         let (mask_r, rem_r) = select_paced(&reshow_items, 0, 0);
         assert_eq!(mask_r, vec![true, true, true]);
@@ -4690,10 +5477,10 @@ mod round4_tests {
     }
 
     #[test]
-    fn unemptiable_heaps_are_skipped_and_sparse_thresholds_tightened() {
+    fn unemptiable_heaps_are_skipped_and_sparse_thresholds_relaxed() {
         let mb = 1u64 << 20;
         // Heap 1: 6 MiB movable + 4 MiB kept == 10 MiB used -> emptiable.
-        // Heap 2: 8 MiB movable + 1 MiB kept < 10 MiB used (pinned by 1 MiB loaded texture) -> skipped.
+        // Heap 2: 8 MiB movable + 1 MiB kept < 10 MiB used (pinned by 1 MiB immovable texture) -> skipped.
         // Heap 3: 0 movable + 5 MiB kept == 5 MiB used -> emptiable.
         let cands = [(1, 6 * mb, 10 * mb), (2, 8 * mb, 10 * mb)];
         let kept = [(1, 4 * mb, 10 * mb), (2, 1 * mb, 10 * mb), (3, 5 * mb, 5 * mb)];
@@ -4702,11 +5489,11 @@ mod round4_tests {
         assert!(!ok.contains(&2));
         assert!(ok.contains(&3));
 
-        // Sparse threshold: <= 30% normally, <= 40% when at/over target.
-        assert!(is_sparse_heap(30, 100, false));
-        assert!(!is_sparse_heap(31, 100, false));
-        assert!(is_sparse_heap(40, 100, true));
-        assert!(!is_sparse_heap(41, 100, true));
+        // Sparse threshold: <= 35% normally, <= 45% when over_target or stream_free > 384 MiB.
+        assert!(is_sparse_heap(35, 100, false));
+        assert!(!is_sparse_heap(36, 100, false));
+        assert!(is_sparse_heap(45, 100, true));
+        assert!(!is_sparse_heap(46, 100, true));
         assert!(!is_sparse_heap(0, 0, true));
     }
 
@@ -4714,12 +5501,239 @@ mod round4_tests {
     fn packer_quiet_check_is_lock_free_and_enforces_quiet_window() {
         let busy_at = AtomicU64::new(0);
         // Never busy yet and 0 open changes -> quiet immediately.
-        assert!(packer_is_quiet(0, &busy_at, 1_000, 2_000));
-        // Any open change -> not quiet, records busy timestamp.
-        assert!(!packer_is_quiet(1, &busy_at, 5_000, 2_000));
-        // Open changes back to 0, still within 2000 ms quiet window -> not quiet.
-        assert!(!packer_is_quiet(0, &busy_at, 6_999, 2_000));
-        // At 2000 ms after last busy -> quiet again.
-        assert!(packer_is_quiet(0, &busy_at, 7_000, 2_000));
+        assert!(packer_is_quiet(0, &busy_at, 1_000, 250, 0));
+        // Any open change under normal headroom (max_open = 0) -> not quiet, records busy timestamp.
+        assert!(!packer_is_quiet(1, &busy_at, 5_000, 250, 0));
+        // Open changes back to 0, still within 250 ms quiet window -> not quiet.
+        assert!(!packer_is_quiet(0, &busy_at, 5_249, 250, 0));
+        // At 250 ms after last busy -> quiet again.
+        assert!(packer_is_quiet(0, &busy_at, 5_250, 250, 0));
+        // Under pressure (max_open = 16): allows <= 16 open changes, pauses during > 16 burst.
+        assert!(packer_is_quiet(1, &busy_at, 5_251, 250, 16));
+        assert!(packer_is_quiet(16, &busy_at, 5_251, 250, 16));
+        assert!(!packer_is_quiet(17, &busy_at, 5_251, 250, 16));
+    }
+}
+
+#[cfg(test)]
+mod round5_tests {
+    use super::*;
+
+    #[test]
+    fn large_whole_and_first_residency_wave_is_paced_with_gpu_upload_priority() {
+        let kb = 1u64 << 10;
+        let mb = 1u64 << 20;
+        // Simulate a 600-texture zone-transition wave: 590 CPU-uploaded Kind::Whole /
+        // first-residency streamed mips (each 64 KiB, deferrable) + 10 late GpuUpload
+        // textures (each 1 MiB) + 2 urgent loaded textures.
+        let mut items = Vec::new();
+        for i in 0..590u64 {
+            let tex = 10_000 + i as usize;
+            items.push(PaceItem { target: tex, copy_from: None, shows_handle: None, urgent: false, gpu_priority: false, bytes: 64 * kb });
+            items.push(PaceItem { target: tex, copy_from: None, shows_handle: Some(100 + i), urgent: false, gpu_priority: false, bytes: 0 });
+        }
+        for i in 0..10u64 {
+            let tex = 20_000 + i as usize;
+            items.push(PaceItem { target: tex, copy_from: None, shows_handle: None, urgent: false, gpu_priority: true, bytes: mb });
+            items.push(PaceItem { target: tex, copy_from: None, shows_handle: Some(1_000 + i), urgent: false, gpu_priority: false, bytes: 0 });
+        }
+        for i in 0..2u64 {
+            let tex = 30_000 + i as usize;
+            items.push(PaceItem { target: tex, copy_from: None, shows_handle: None, urgent: false, gpu_priority: false, bytes: 2 * mb });
+            items.push(PaceItem { target: tex, copy_from: None, shows_handle: Some(2_000 + i), urgent: true, gpu_priority: false, bytes: 0 });
+        }
+
+        let (mask, remaining) = select_paced(&items, 256, 32 * mb);
+        // 2 urgent loaded + 10 GpuUpload + 246 CPU streamed = 258 groups drained; 344 deferred!
+        assert_eq!(remaining, 600 - 256);
+        let taken_ops = mask.iter().filter(|&&t| t).count();
+        assert_eq!(taken_ops, (256 + 2) * 2);
+        // All 10 GpuUpload groups (indices 1180..1200) and both loaded groups (1200..1204) drained immediately.
+        assert!(mask[1180..1204].iter().all(|&t| t));
+        // First 246 CPU groups drained; remaining 344 CPU groups deferred cleanly.
+        assert!(mask[..246 * 2].iter().all(|&t| t));
+        assert!(mask[246 * 2..1180].iter().all(|&t| !t));
+    }
+
+    #[test]
+    fn push_back_ops_prepends_ahead_of_existing_ops_preserving_order() {
+        let mut queue = vec![10u32, 11, 12];
+        prepend_vec(&mut queue, vec![1, 2, 3]);
+        assert_eq!(queue, vec![1, 2, 3, 10, 11, 12]);
+        prepend_vec(&mut queue, Vec::new());
+        assert_eq!(queue, vec![1, 2, 3, 10, 11, 12]);
+        // Empty push_back_ops is a safe no-op.
+        push_back_ops(Vec::new());
+    }
+
+    #[test]
+    fn sent_batch_marks_loaded_handles_under_one_lock_and_ignores_others() {
+        let dummy_range = Range {
+            kind: Kind::Whole,
+            texinfo: 0,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: 0,
+            cpu_read: false,
+            shifted: false,
+            content: None,
+        };
+        let make_record = |loaded: bool| Record {
+            range: dummy_range,
+            key: [0; 14],
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: 0,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: loaded.then(|| {
+                Box::new(Loading { field: true, told: true, objects: 0, row_prefix: None, unsent: None, sent: false })
+            }),
+        };
+        let (h1, h2, h_mip) = with_mips(|m| (insert(m, make_record(true)), insert(m, make_record(true)), insert(m, make_record(false))));
+        sent_batch(&[]);
+        sent_batch(&[h1, h_mip, HANDLE, h2]);
+        let (s1, s2, sm) = with_mips(|m| {
+            (
+                record(m, h1).ok().and_then(|r| r.loaded.as_ref()).is_some_and(|l| l.sent),
+                record(m, h2).ok().and_then(|r| r.loaded.as_ref()).is_some_and(|l| l.sent),
+                record(m, h_mip).ok().is_some_and(|r| r.loaded.is_none()),
+            )
+        });
+        assert!(s1 && s2 && sm);
+        with_mips(|m| {
+            free(m, h1);
+            free(m, h2);
+            free(m, h_mip);
+        });
+    }
+
+    #[test]
+    fn multi_submit_frame_pacing_shares_single_frame_budget_without_oversize_creep() {
+        let mb = 1u64 << 20;
+        // 30 deferrable 2 MiB textures across multiple submits in one frame.
+        let make_items = |n: usize, bytes: u64| -> Vec<PaceItem> {
+            let mut items = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let target = 0x5000 + i * 0x10;
+                items.push(PaceItem {
+                    target,
+                    copy_from: None,
+                    shows_handle: None,
+                    urgent: false,
+                    gpu_priority: false,
+                    bytes,
+                });
+                items.push(PaceItem {
+                    target,
+                    copy_from: None,
+                    shows_handle: Some(i as u64 + 1),
+                    urgent: false,
+                    gpu_priority: false,
+                    bytes: 0,
+                });
+            }
+            items
+        };
+        let items = make_items(30, 2 * mb);
+        // Submit 1 (first of frame): budget 16 MiB / 64 changes -> takes 8 textures (16 MiB).
+        let (m1, rem1, c1, b1) = select_paced_usage(&items, 64, 16 * mb, true);
+        assert_eq!((c1, b1, rem1), (8, 16 * mb, 22));
+        // Submit 2 (same frame, remaining frame budget = 20 - 16 = 4 MiB, allow_oversize_first = false):
+        // takes at most 2 more textures (4 MiB), total 20 MiB.
+        let rest1: Vec<PaceItem> = items.iter().copied().zip(m1).filter(|&(_, t)| !t).map(|(it, _)| it).collect();
+        let (m2, rem2, c2, b2) = select_paced_usage(&rest1, 96 - c1, 20 * mb - b1, false);
+        assert_eq!((c2, b2, rem2), (2, 4 * mb, 20));
+        // Submit 3 (same frame, 0 bytes remaining): takes 0 deferrable textures.
+        let rest2: Vec<PaceItem> = rest1.iter().copied().zip(m2).filter(|&(_, t)| !t).map(|(it, _)| it).collect();
+        let (_, rem3, c3, b3) = select_paced_usage(&rest2, 96 - c1 - c2, 0, false);
+        assert_eq!((c3, b3, rem3), (0, 0, 20));
+        // Single oversized 28 MiB texture on submit 1 of frame still makes forward progress.
+        let big = make_items(1, 28 * mb);
+        let (_, rem_big, c_big, b_big) = select_paced_usage(&big, 64, 16 * mb, true);
+        assert_eq!((c_big, b_big, rem_big), (1, 28 * mb, 0));
+        // Same oversized 28 MiB texture on submit 2 after frame already made progress is deferred.
+        let (_, rem_big2, c_big2, b_big2) = select_paced_usage(&big, 64, 4 * mb, false);
+        assert_eq!((c_big2, b_big2, rem_big2), (0, 0, 1));
+    }
+
+    #[test]
+    fn copy_from_followed_by_same_handle_reshow_never_deadlocks() {
+        let mb = 1u64 << 20;
+        let tex_a = 0xA000usize;
+        let tex_b = 0xB000usize;
+        let tex_c = 0xC000usize;
+        // Case 1 (exact Round 5.1 2-node deadlock): A is already resident on GPU;
+        // Group 0 copies from A -> B and shows B on handle 1; Group 1 drops/reshows
+        // A on handle 1 via Store::find (0 writes to A). Must drain cleanly to 0!
+        let items_2node = [
+            PaceItem { target: tex_b, copy_from: Some(tex_a), shows_handle: None, urgent: false, gpu_priority: false, bytes: 2 * mb },
+            PaceItem { target: tex_b, copy_from: None, shows_handle: Some(1), urgent: false, gpu_priority: false, bytes: 0 },
+            PaceItem { target: tex_a, copy_from: None, shows_handle: Some(1), urgent: false, gpu_priority: false, bytes: 0 },
+        ];
+        let (mask, rem, took_c, _) = select_paced_usage(&items_2node, 64, 16 * mb, true);
+        assert_eq!(rem, 0, "2-node Copy::from + Store::find reshow must never deadlock");
+        assert_eq!(took_c, 2);
+        assert!(mask.iter().all(|&m| m));
+
+        // Case 2 (3-node multi-handle cycle): H1 copies A->B, H2 copies B->C, H2 reshows A.
+        let items_3node = [
+            PaceItem { target: tex_b, copy_from: Some(tex_a), shows_handle: None, urgent: false, gpu_priority: false, bytes: mb },
+            PaceItem { target: tex_b, copy_from: None, shows_handle: Some(1), urgent: false, gpu_priority: false, bytes: 0 },
+            PaceItem { target: tex_c, copy_from: Some(tex_b), shows_handle: None, urgent: false, gpu_priority: false, bytes: mb },
+            PaceItem { target: tex_c, copy_from: None, shows_handle: Some(2), urgent: false, gpu_priority: false, bytes: 0 },
+            PaceItem { target: tex_a, copy_from: None, shows_handle: Some(2), urgent: false, gpu_priority: false, bytes: 0 },
+        ];
+        let (mask3, rem3, took3, _) = select_paced_usage(&items_3node, 64, 16 * mb, true);
+        assert_eq!(rem3, 0, "3-node multi-handle reshow must never deadlock");
+        assert_eq!(took3, 3);
+        assert!(mask3.iter().all(|&m| m));
+
+        // Case 3: When A *is* written in the same queue, reshow of A still depends on A's upload.
+        let items_real_dep = [
+            PaceItem { target: tex_a, copy_from: None, shows_handle: None, urgent: false, gpu_priority: false, bytes: 10 * mb },
+            PaceItem { target: tex_a, copy_from: None, shows_handle: Some(1), urgent: false, gpu_priority: false, bytes: 0 },
+            PaceItem { target: tex_a, copy_from: None, shows_handle: Some(2), urgent: false, gpu_priority: false, bytes: 0 },
+        ];
+        // With budget = 1 change, Group 0 drains and Group 1 waits; with budget = 0, both stay blocked cleanly.
+        let (m_one, rem_one, _, _) = select_paced_usage(&items_real_dep, 1, 16 * mb, true);
+        assert_eq!((m_one, rem_one), (vec![true, true, false], 1));
+    }
+
+    #[test]
+    fn oversize_texture_after_zero_byte_show_and_gpu_upload_makes_forward_progress() {
+        let mb = 1u64 << 20;
+        let items = [
+            // Group 0: 0-byte Store::find cache hit
+            PaceItem { target: 0x1000, copy_from: None, shows_handle: Some(1), urgent: false, gpu_priority: false, bytes: 0 },
+            // Group 1: 28 MiB oversized CPU upload (> 16 MiB cap)
+            PaceItem { target: 0x2000, copy_from: None, shows_handle: None, urgent: false, gpu_priority: false, bytes: 28 * mb },
+            PaceItem { target: 0x2000, copy_from: None, shows_handle: Some(2), urgent: false, gpu_priority: false, bytes: 0 },
+            // Group 2: 2 MiB GpuUpload (runs in Pass B before Pass C!)
+            PaceItem { target: 0x3000, copy_from: None, shows_handle: None, urgent: false, gpu_priority: true, bytes: 2 * mb },
+            PaceItem { target: 0x3000, copy_from: None, shows_handle: Some(3), urgent: false, gpu_priority: false, bytes: 0 },
+        ];
+        let (mask, rem, _, _) = select_paced_usage(&items, 64, 16 * mb, true);
+        assert_eq!(rem, 0, "oversized CPU texture must not starve behind 0-byte Shows or Pass B GpuUpload");
+        assert!(mask.iter().all(|&m| m));
+    }
+
+    #[test]
+    fn early_queue_drains_priority_lane_before_normal_and_enforces_cap() {
+        let mut q = EarlyQueue::new(2);
+        assert_eq!(q.push(std::sync::Weak::new(), false), Given::Queued);
+        assert_eq!(q.push(std::sync::Weak::new(), false), Given::Queued);
+        assert_eq!(q.push(std::sync::Weak::new(), false), Given::Full);
+        // Priority lane has independent capacity and drains ahead of normal items.
+        assert_eq!(q.push(std::sync::Weak::new(), true), Given::Queued);
+        assert_eq!(q.pop().map(|(_, p)| p), Some(true));
+        assert_eq!(q.pop().map(|(_, p)| p), Some(false));
+        assert_eq!(q.pop().map(|(_, p)| p), Some(false));
+        assert!(q.pop().is_none());
     }
 }

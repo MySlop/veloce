@@ -93,9 +93,9 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// Where the search for free dynamic slots starts, and a bitset of which
+    /// dynamic slots are taken (bit `i` = 1 when taken by a list not yet reset).
+    next: Mutex<(u32, Vec<u64>)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -595,7 +595,14 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            next: Mutex::new((0, {
+                let mut words = vec![0u64; (dynamic as usize).div_ceil(64)];
+                let fixed_slots = (fixed as usize).min(dynamic as usize);
+                if fixed_slots > 0 {
+                    set_taken_range(&mut words, 0, fixed_slots);
+                }
+                words
+            })),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
@@ -1082,35 +1089,141 @@ fn dynamic_refusal_due(failures: u64) -> bool {
     failures == 1 || failures % 1024 == 0
 }
 
-/// The slots a search for a free run of `n` looks at, in order: from `next` to
-/// the end of the ring, then from the start up to `n - 1` slots past `next`,
-/// so a free run that lies across `next` is found too. From `next == 0` the
-/// first part is the whole ring and there is nothing before `next` to come
-/// back for.
-fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
-    let next = next.min(len);
-    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
-    (next..len).chain(0..back)
+/// Marks the consecutive dynamic slots `start..start + n` as taken (1) in the
+/// `u64` bitset `taken`.
+#[inline]
+fn set_taken_range(taken: &mut [u64], start: usize, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let end = start + n;
+    let first_word = start >> 6;
+    let last_word = (end - 1) >> 6;
+    if first_word == last_word {
+        let lo = start & 63;
+        let mask = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << lo };
+        taken[first_word] |= mask;
+        return;
+    }
+    let lo = start & 63;
+    taken[first_word] |= u64::MAX << lo;
+    for word in &mut taken[(first_word + 1)..last_word] {
+        *word = u64::MAX;
+    }
+    let hi = end & 63;
+    taken[last_word] |= if hi == 0 { u64::MAX } else { (1u64 << hi) - 1 };
 }
 
-/// The first of `n` free slots in a row in `taken` (a ring of `taken.len()`
-/// slots), searched from `next` ([`search_order`]). A run does not wrap past
-/// the end of the ring.
-fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
-    let len = taken.len();
+/// Fast path for `n == 1`: finds the first 0 (free) bit in `[start, end)` using
+/// word-level `(!word).trailing_zeros()`, skipping full 64-slot words in 1 cycle.
+#[inline]
+fn find_free_one(taken: &[u64], start: usize, end: usize) -> Option<usize> {
+    if start >= end {
+        return None;
+    }
+    let first_word = start >> 6;
+    let last_word = (end - 1) >> 6;
+    for (w, &raw) in taken.iter().enumerate().take(last_word + 1).skip(first_word) {
+        let mut word = raw;
+        if w == first_word {
+            let lo = start & 63;
+            if lo != 0 {
+                word |= (1u64 << lo) - 1;
+            }
+        }
+        if w == last_word {
+            let hi = end & 63;
+            if hi != 0 {
+                word |= !((1u64 << hi) - 1);
+            }
+        }
+        if word != u64::MAX {
+            return Some((w << 6) + (!word).trailing_zeros() as usize);
+        }
+    }
+    None
+}
+
+/// Finds the first contiguous run of `n` 0 (free) bits inside `[start, end)`.
+fn find_free_run(taken: &[u64], start: usize, end: usize, n: usize) -> Option<usize> {
+    if n == 0 || end.saturating_sub(start) < n {
+        return None;
+    }
+    if n == 1 {
+        return find_free_one(taken, start, end);
+    }
+    let first_word = start >> 6;
+    let last_word = (end - 1) >> 6;
+    let mut run = 0usize;
+    for (w, &raw) in taken.iter().enumerate().take(last_word + 1).skip(first_word) {
+        let word_base = w << 6;
+        let mut word = raw;
+        if w == first_word {
+            let lo = start & 63;
+            if lo != 0 {
+                word |= (1u64 << lo) - 1;
+            }
+        }
+        if w == last_word {
+            let hi = end & 63;
+            if hi != 0 {
+                word |= !((1u64 << hi) - 1);
+            }
+        }
+        if word == u64::MAX {
+            run = 0;
+            continue;
+        }
+        if word == 0 {
+            let run_start = word_base - run;
+            run += 64;
+            if run >= n {
+                return Some(run_start);
+            }
+            continue;
+        }
+        // Mixed word: walk alternating runs of free (1 in `free_bits`) and taken (0)
+        // bits via `trailing_ones` / `trailing_zeros`.
+        let free_bits = !word;
+        let mut bit = 0usize;
+        while bit < 64 {
+            let shifted = free_bits >> bit;
+            if shifted == 0 {
+                run = 0;
+                break;
+            }
+            if shifted & 1 == 1 {
+                let free_len = shifted.trailing_ones() as usize;
+                let run_start = word_base + bit - run;
+                run += free_len;
+                if run >= n {
+                    return Some(run_start);
+                }
+                bit += free_len;
+            } else {
+                run = 0;
+                bit += shifted.trailing_zeros() as usize;
+            }
+        }
+    }
+    None
+}
+
+/// The first of `n` free slots in a row in `taken` (a bitset of `len` slots,
+/// bit = 1 taken, bit = 0 free), searched from `next` to `len`, then from `0`
+/// up to `(next + n - 1).min(len)` so a free run lying across `next` is found
+/// too. A run never wraps past `len`.
+fn free_run(taken: &[u64], len: usize, next: usize, n: usize) -> Option<usize> {
     if n == 0 || n > len {
         return None;
     }
-    let (mut run, mut last) = (0, usize::MAX);
-    for at in search_order(len, next, n) {
-        if at != last.wrapping_add(1) {
-            run = 0;
-        }
-        last = at;
-        run = if taken[at] { 0 } else { run + 1 };
-        if run == n {
-            return Some(at + 1 - n);
-        }
+    let next = next.min(len);
+    if let Some(first) = find_free_run(taken, next, len, n) {
+        return Some(first);
+    }
+    if next > 0 {
+        let back = (next + n - 1).min(len);
+        return find_free_run(taken, 0, back, n);
     }
     None
 }
@@ -1135,7 +1248,7 @@ impl HostHeap {
         // From `next` to the end, then back to `n - 1` slots past `next`: a
         // free run that lies across `next` is found too, and a run never wraps
         // past the end.
-        let found = if enough { free_run(taken, *next as usize, n) } else { None };
+        let found = if enough { free_run(taken, self.dynamic as usize, *next as usize, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -1155,7 +1268,7 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
+        set_taken_range(taken, first, n);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
@@ -4646,7 +4759,7 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
 fn give_back<T>(
-    next: &Mutex<(u32, Vec<bool>)>,
+    next: &Mutex<(u32, Vec<u64>)>,
     kept: &[Mutex<Option<T>>],
     base: u32,
     dynamic: u32,
@@ -4656,21 +4769,33 @@ fn give_back<T>(
 ) -> Vec<T> {
     let mut old = Vec::new();
     let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
+    let start = at as usize;
     let end = at.saturating_add(n).min(dynamic) as usize;
-    if let Some(slots) = guard.1.get_mut(at as usize..end) {
-        let mut count = 0;
-        for (i, taken) in slots.iter_mut().enumerate() {
-            if !*taken {
-                continue;
+    if start < end {
+        let mut count = 0u32;
+        let first_word = start >> 6;
+        let last_word = (end - 1) >> 6;
+        for w in first_word..=last_word {
+            let Some(word) = guard.1.get_mut(w) else {
+                break;
+            };
+            let lo = if w == first_word { start & 63 } else { 0 };
+            let hi = if w == last_word { end & 63 } else { 0 };
+            let lo_mask = u64::MAX << lo;
+            let hi_mask = if hi == 0 { u64::MAX } else { (1u64 << hi) - 1 };
+            let mut set_bits = *word & (lo_mask & hi_mask);
+            while set_bits != 0 {
+                let bit = set_bits.trailing_zeros() as usize;
+                set_bits &= set_bits - 1;
+                count += 1;
+                let index = (base as usize).saturating_add((w << 6) + bit);
+                if let Some(slot) = kept.get(index)
+                    && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                {
+                    old.push(resource);
+                }
+                *word &= !(1u64 << bit);
             }
-            count += 1;
-            let index = (base as usize).saturating_add(at as usize + i);
-            if let Some(slot) = kept.get(index)
-                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
-                old.push(resource);
-            }
-            *taken = false;
         }
         given(count);
     }
@@ -5603,7 +5728,7 @@ mod tests {
     fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
         use std::sync::{Arc, Barrier};
         const ROUNDS: usize = 20_000;
-        let next = Arc::new(Mutex::new((0u32, vec![true])));
+        let next = Arc::new(Mutex::new((0u32, vec![1u64])));
         let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
         let barrier = Arc::new(Barrier::new(2));
         let releaser = {
@@ -5613,7 +5738,7 @@ mod tests {
                 for round in 0..ROUNDS {
                     // The slot is taken and keeps this round's old resource.
                     *kept[0].lock().unwrap() = Some(2 * round);
-                    next.lock().unwrap().1[0] = true;
+                    next.lock().unwrap().1[0] |= 1;
                     barrier.wait();
                     let mut count = 0;
                     retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
@@ -5631,8 +5756,8 @@ mod tests {
             // Take the slot as soon as it reads free, and keep a new resource.
             loop {
                 let mut guard = next.lock().unwrap();
-                if !guard.1[0] {
-                    guard.1[0] = true;
+                if guard.1[0] & 1 == 0 {
+                    guard.1[0] |= 1;
                     break;
                 }
                 drop(guard);
@@ -5658,17 +5783,26 @@ mod tests {
     /// the dynamic slots or one that overflows is cut where they end.
     #[test]
     fn give_back_counts_and_empties_only_taken_slots() {
-        let next = Mutex::new((0u32, vec![true, false, true, true]));
+        let next = Mutex::new((0u32, vec![0b1101u64]));
         let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
         let mut count = 0;
         let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
         assert_eq!((count, old), (2, vec![2, 4]));
         assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
-        assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
+        assert_eq!(next.lock().unwrap().1, [0b1000u64]);
         let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+
+        // Cross-word release across bits 62..66.
+        let mut words = vec![0u64; 2];
+        set_taken_range(&mut words, 62, 4);
+        let wide_next = Mutex::new((0u32, words));
+        let wide_kept: Vec<Mutex<Option<u32>>> = (0..70).map(|i| Mutex::new(Some(i))).collect();
+        let old = give_back(&wide_next, &wide_kept, 0, 70, 62, 4, |given| count = given);
+        assert_eq!((count, old), (4, vec![62, 63, 64, 65]));
+        assert_eq!(wide_next.lock().unwrap().1, [0, 0]);
     }
 
     /// Only a sampler's records are taken for one in a heap of views.
@@ -5931,45 +6065,145 @@ mod tests {
 /// The free-run search of [`super::HostHeap::dynamic`], on its own.
 #[cfg(test)]
 mod free_run_tests {
-    use super::{free_run, search_order};
+    use super::{free_run, set_taken_range};
 
-    fn ring(taken: &str) -> Vec<bool> {
-        taken.bytes().map(|b| b == b'x').collect()
+    fn ring(taken: &str) -> (Vec<u64>, usize) {
+        let len = taken.len();
+        let mut words = vec![0u64; len.div_ceil(64)];
+        for (i, b) in taken.bytes().enumerate() {
+            if b == b'x' {
+                words[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+        (words, len)
+    }
+
+    fn naive_free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+        let len = taken.len();
+        if n == 0 || n > len {
+            return None;
+        }
+        let next = next.min(len);
+        let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
+        let (mut run, mut last) = (0, usize::MAX);
+        for at in (next..len).chain(0..back) {
+            if at != last.wrapping_add(1) {
+                run = 0;
+            }
+            last = at;
+            run = if taken[at] { 0 } else { run + 1 };
+            if run == n {
+                return Some(at + 1 - n);
+            }
+        }
+        None
     }
 
     /// A run that begins before `next` and runs past it is found: the first
     /// part of the search (from `next` to the end) cannot see it.
     #[test]
     fn a_run_that_lies_across_next_is_found() {
-        let t = ring("xx....xx");
-        assert_eq!(free_run(&t, 2, 4), Some(2));
+        let (t, len) = ring("xx....xx");
+        assert_eq!(free_run(&t, len, 2, 4), Some(2));
+        assert_eq!(free_run(&t, len, 4, 4), Some(2));
         // The same ring with `next` past the run's end: found from the start.
-        assert_eq!(free_run(&t, 6, 4), Some(2));
+        assert_eq!(free_run(&t, len, 6, 4), Some(2));
         // One free slot short of a run: none.
-        assert_eq!(free_run(&t, 2, 5), None);
+        assert_eq!(free_run(&t, len, 2, 5), None);
         // A run never wraps past the end of the ring: the free slots 6, 7, 0 and 1
         // are four, but not in a row on the ring.
-        assert_eq!(free_run(&ring("..xxxx.."), 6, 4), None);
+        let (wrap, wlen) = ring("..xxxx..");
+        assert_eq!(free_run(&wrap, wlen, 6, 4), None);
         // From the start the first fit is the run at 0, not the wrap.
-        assert_eq!(free_run(&ring("..xxxx.."), 0, 2), Some(0));
-    }
-
-    /// From 0 each slot is looked at once: a failed search on a fragmented
-    /// ring does not go over its first slots again under the lock.
-    #[test]
-    fn from_zero_each_slot_is_looked_at_once() {
-        assert!(search_order(8, 0, 3).eq(0..8));
-        assert_eq!(free_run(&ring(".x.x.x.x"), 0, 3), None);
-        // From elsewhere the search comes back n - 1 slots past `next`.
-        assert!(search_order(8, 5, 3).eq((5..8).chain(0..7)));
-        assert!(search_order(8, 9, 3).eq(0..8));
+        assert_eq!(free_run(&wrap, wlen, 0, 2), Some(0));
     }
 
     #[test]
-    fn nothing_free_or_too_long() {
-        assert_eq!(free_run(&ring("xxxx"), 1, 1), None);
-        assert_eq!(free_run(&ring("...."), 0, 5), None);
-        assert_eq!(free_run(&ring("...."), 0, 0), None);
-        assert_eq!(free_run(&ring("...."), 9, 4), Some(0));
+    fn fragmented_ring_and_nothing_free_or_too_long() {
+        let (frag, flen) = ring(".x.x.x.x");
+        assert_eq!(free_run(&frag, flen, 0, 3), None);
+        assert_eq!(free_run(&frag, flen, 0, 1), Some(0));
+        assert_eq!(free_run(&frag, flen, 1, 1), Some(2));
+        let (full, full_len) = ring("xxxx");
+        assert_eq!(free_run(&full, full_len, 1, 1), None);
+        let (empty, empty_len) = ring("....");
+        assert_eq!(free_run(&empty, empty_len, 0, 5), None);
+        assert_eq!(free_run(&empty, empty_len, 0, 0), None);
+        assert_eq!(free_run(&empty, empty_len, 9, 4), Some(0));
+    }
+
+    #[test]
+    fn bitset_handles_word_boundaries_multiword_runs_and_padding() {
+        // 3 words covering 130 slots (2 bits used in word 2; bits 2..64 are padding).
+        let len = 130;
+        let mut words = vec![u64::MAX, u64::MAX, u64::MAX];
+        // Carve a 5-slot run crossing word 0 -> word 1: bits 61..66.
+        words[0] &= !(0b111u64 << 61);
+        words[1] &= !0b11u64;
+        assert_eq!(free_run(&words, len, 0, 1), Some(61));
+        assert_eq!(free_run(&words, len, 63, 1), Some(63));
+        assert_eq!(free_run(&words, len, 64, 1), Some(64));
+        assert_eq!(free_run(&words, len, 66, 1), Some(61));
+        assert_eq!(free_run(&words, len, 0, 5), Some(61));
+        assert_eq!(free_run(&words, len, 63, 5), Some(61));
+        assert_eq!(free_run(&words, len, 0, 6), None);
+
+        // Padding bits >= len in the last word must never be returned as free:
+        // with bits 61..66 still free, asking for 3 at 128 must skip padding 130..192
+        // and wrap to 61; with words 0..2 full, it must return None.
+        words[2] = 0; // bits 128, 129 free; bits 130..192 are outside `len`.
+        assert_eq!(free_run(&words, len, 128, 2), Some(128));
+        assert_eq!(free_run(&words, len, 128, 3), Some(61));
+        words[0] = u64::MAX;
+        words[1] = u64::MAX;
+        assert_eq!(free_run(&words, len, 128, 2), Some(128));
+        assert_eq!(free_run(&words, len, 128, 3), None);
+        assert_eq!(free_run(&words, len, 0, 3), None);
+
+        // Multi-word run spanning a completely free middle word (70 slots: 60..130).
+        let mut wide = vec![u64::MAX, 0, 0];
+        wide[0] &= !(0b1111u64 << 60);
+        assert_eq!(free_run(&wide, len, 0, 70), Some(60));
+        assert_eq!(free_run(&wide, len, 0, 71), None);
+
+        // set_taken_range sets exact bits across 1, 2, and 3 words.
+        let mut mark = vec![0u64; 3];
+        set_taken_range(&mut mark, 62, 68); // 62..130
+        assert_eq!(mark[0], 0b11u64 << 62);
+        assert_eq!(mark[1], u64::MAX);
+        assert_eq!(mark[2], 0b11u64);
+    }
+
+    #[test]
+    fn bitset_free_run_matches_naive_reference_exhaustively() {
+        let len = 130usize;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for pattern in 0..32 {
+            let mut bools = vec![false; len];
+            let mut words = vec![0u64; len.div_ceil(64)];
+            for i in 0..len {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                // Mix sparse, dense, and clustered occupancy patterns.
+                let taken = match pattern % 4 {
+                    0 => (state >> 61) != 0, // 87.5% taken
+                    1 => (state >> 62) == 0, // 25% taken
+                    2 => ((i / 5) + pattern) % 3 != 0,
+                    _ => (state >> 63) != 0, // 50% taken
+                };
+                bools[i] = taken;
+                if taken {
+                    words[i >> 6] |= 1u64 << (i & 63);
+                }
+            }
+            for &next in &[0usize, 1, 31, 63, 64, 65, 127, 129, 130] {
+                for &n in &[1usize, 2, 3, 5, 17, 64, 65] {
+                    assert_eq!(
+                        free_run(&words, len, next, n),
+                        naive_free_run(&bools, next, n),
+                        "mismatch at pattern={pattern} next={next} n={n}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -37,14 +37,14 @@ Veloce resolves each of these paths systematically and instruments every subsyst
 
 | Subsystem | What Changed in Veloce | Primary Files |
 |---|---|---|
-| **Draw Recording & Descriptors** | Lock-free fast path in `HostHeap::make_from` before acquiring stripe locks; **256 hashed descriptor stripes** and **256-slot `LARP_COPY_MEMO`** enabled by default; cached RTV/DSV handles on `HostTexture`; per-list pipeline/scratch bump cursor; removed per-draw global `SAID` RT warning mutex. | `crates/larp-gpu/src/descriptor/host.rs`, `stripes.rs`, `draw.rs`, `host.rs`, `rt.rs` |
-| **Submit & Staging Pipeline** | Decoupled `FEED` mutex from sorting and write-combined `memcpy`; recycled 16 MiB `Staging` arenas (eliminating synchronous 40 ms `CreateCommittedResource` spikes in `p_send`); conditional `scatter_behind_copies` GPU synchronization; atomic work-stealing in `shadow::wide`. | `crates/larp-gpu/src/heapfeed.rs`, `staging.rs`, `host.rs`, `shadow.rs` |
-| **Heaps, VRAM & Detiling** | 12-bucket lifetime-segregated VRAM pools with Mid-tier 32 MiB sizing for 12 GB cards; single-flight per-bucket `GROW_LOCKS` eliminating thundering-herd `CreateHeap`; 64 MiB `Bucket::Upload` heaps with recycled 16 MiB rings; 15-second empty-heap sweep hysteresis; split VRAM / PC-RAM `ownedslab` pools; bounded 2-arena GPU detile scratch pool with non-blocking CPU fallback. | `crates/larp-gpu/src/heaps.rs`, `pieces.rs`, `ownedslab.rs`, `detile_gpu.rs`, `poolheap.rs` |
-| **Mip Streaming & Texture Packer** | Parallel tail-end texture pre-creation (`mips::prepare_burst`); **zero-read GPU tail-mip derivation** on mip downgrades; striped `MIP_VERSIONS` invalidation isolated from `draw::Memo`; `cardmem` pressure hysteresis (`45`-frame raise + `180`-frame cooldown); paced mip/SRV drains (`<= 256` per submit); unemptiable-heap filtering + `D3D12MA::SortByFreeSize()` cutting packer churn by ~98%. | `crates/larp-gpu/src/mips.rs`, `texevents.rs`, `texheap.rs`, `cardmem.rs`, `d3d12ma/shim.cpp` |
-| **RT / BVH Concurrency** | Split tiny `TOP_MAP` (TLAS) from `MAP` (10k+ BLAS); read-only fast path for compatible in-place BLAS updates; 16-shard **32,768-entry `PREBUILD_CACHE`** with zero-alloc slice lookups; chunked 4 MiB decoded / 8 MiB scratch rehydration; `RwLock` on `pieces::STATE` with D3D12 allocations moved outside the lock; persistent GPU `Live` TLAS tables; preserved `compactable` flag across in-place BLAS updates. | `crates/larp-gpu/src/rt.rs`, `bvh.rs`, `pieces.rs` |
-| **Ray Reconstruction & RT Shadows** | Authoritative primary-camera (`71883e40620a567a`) capture immune to shadow/probe compute overwrites; exact projection scaling in `ViewToClipMatrix`; opt-in pre-exposure reactive mask (`LARP_RR_REACTIVE=0` default); persistent DLSS Super Resolution alongside RR on `>= 10 GiB` GPUs (zero cutscene hitches); closest-hit directional RT shadow queries in 4 replacement compute shaders; DLSS FG wire/smear fixes. | `crates/larp-gpu/src/rr.rs`, `rr/convert.rs`, `dlss.rs`, `shaders/replace/*.compute.hlsl` |
-| **Dual-CCD CPU Scheduling** | Asymmetric **`split`** core placement for 16C+ dual-CCD CPUs (Ryzen 9 5950X/7950X/9950X): pins the hot GPU cluster (`subrender 0..7`, `Render`, `title: submits`, `larp-relay/land/wait`) to **CCD0** (shared 32 MiB L3) while isolating background workers (`dstorage`, `XMA`, pipeline compilers, reaper) on **CCD1**; fixes priority inversion by uplifting `title: submits` (`+2`) and GPU relay threads (`+1`). | `crates/larp-hle/src/modules/placement.rs`, `crates/larp-gpu/src/host.rs`, `queue.rs`, `pipeline/make.rs` |
-| **Perflog v3 (`LARP_LOG_PERF`)** | Zero-allocation background JSONL profiler (schema v3) using calibrated `rdtsc` timing, recording per-minute and per-hitch `gpu_busy`, `reflex_ms`, `rec_ms`/`rec_max`, `rt_ms`, `p_send`/`p_mip`, `srv_ms`, full WDDM allocation attribution (`heaps.rs`, D3D12MA, `CreateCommittedResource`), bottleneck tagging, and guaranteed exit `summary` flush. | `crates/larp-gpu/src/perflog.rs`, `frame.rs`, `reflex.rs` |
+| **Draw Recording & Descriptors** | Lock-free fast path in `HostHeap::make_from` before acquiring stripe locks; **256 hashed descriptor stripes** and **256-slot `LARP_COPY_MEMO`** enabled by default; `Vec<u64>` bitset scan for `HostHeap::dynamic`; retired staged views dropped outside `VIEWS` `RwLock` (`#6491`); cached RTV/DSV handles on `HostTexture`; per-list pipeline/scratch bump cursor. | `crates/larp-gpu/src/descriptor/host.rs`, `stage.rs`, `stripes.rs`, `draw.rs`, `host.rs` |
+| **Submit, Barriers & Staging** | Decoupled `FEED` mutex from sorting/WC `memcpy`; recycled 16 MiB `Staging` arenas (`SPARE_ARENAS = 4`); `LATE_MOST = 512` with hysteresis & dedicated `CardResultRing` (eliminating `lists_256` GPU waits); `SCATTER_MAX_BYTES = 32 KiB` + 4 pre-warmed scatter commands; narrowed Enhanced Barriers (`barriers::around`, lazy `Wait::CopyAfter` chain deferral, duplicate `FULL` elision, zero NULL UAV barriers); 128-bit `uint4` fused `CARD_FETCH` / `CARD_COMPARE_WIDE` compiled with `-O3`. | `crates/larp-gpu/src/host.rs`, `barriers.rs`, `list.rs`, `heapfeed.rs`, `staging.rs`, `shadow.rs` |
+| **Heaps, VRAM & Placed RTs/SRVs** | **13-bucket** lifetime-segregated VRAM pools (`CardRtPersistent`, 6 s pressure grace for RT pools, single-flight `GROW_LOCKS`); **D3D12MA lock-free `CreateHeap1`** outside `BlockVector::m_Mutex` + 1-block empty hysteresis; **default-ON placed title SRV textures** in immovable Pools 3 (16 MiB) & **4 (4 MiB, `MinBlockCount=1`, 4 KiB guard)** cutting `CreateCommittedResource` by **99.98%**; default-ON placed render targets (`#4573`, 3× -> 1× NVIDIA RT VRAM); `ownedslab` lock-free heap creation (`#6433`). | `crates/larp-gpu/src/heaps.rs`, `texheap.rs`, `placedrt.rs`, `resource.rs`, `ownedslab.rs`, `d3d12ma/D3D12MemAlloc.cpp`, `d3d12ma/shim.cpp` |
+| **Mip Streaming & Texture Packer** | Non-blocking `Host::mips_send` (`try_texture_existing_only` + 3-frame defer fuse + zero-submit `Shows`-only fast path); background `made_ahead` texture pre-creation worker (`EARLY_MOST = 16384`, priority `for_loaded` lane); atomic `Change` flush + DAG-paced mip waves (`select_paced_usage` + `URGENT_HINT`); AVX2 `MOVNTDQA` unsent-upload reads (`#6555`); `192 MiB` mip pool; `cardmem` pressure recovery (`thin_lvl` returns to `0`); `D3D12MA::SortByFreeSize()` + movable-pool budget tracking. | `crates/larp-gpu/src/mips.rs`, `texevents.rs`, `texheap.rs`, `cardmem.rs`, `hostmem.rs` |
+| **RT / BVH Concurrency** | Split `TOP_MAP` (TLAS) from `MAP` (10k+ BLAS); lock-free `MAP.read()` in-place BLAS updates reusing decoded index buffers (`#6364`) without redundant compacted-size barriers; 16-shard **32,768-entry `PREBUILD_CACHE`** (`96.8%` hit rate); chunked 4 MiB decoded / 8 MiB scratch rehydration; persistent `DEFAULT`-VRAM `LiveGpu` BLAS table; deferred `Arc<Live>` teardown. | `crates/larp-gpu/src/rt.rs`, `bvh.rs`, `pieces.rs` |
+| **Ray Reconstruction & RT Shadows** | Authoritative primary-camera (`71883e40620a567a`) capture + exact `ViewToClipMatrix`; fused `rr/convert.rs` pass (single G-buffer read, lazy `hit_out`/`reactive_out`); `LARP_DLSS_KEEP_SR=0` default on 12 GB GPUs (`-288 MB` VRAM); `[WaveSize(32)]` Ultra RT Directional Shadow kernels (`#6234`) + `RWBuffer<uint>` cascade tiles (`#6313`) + first-hit distant primary RT shadow rays while preserving closest-hit fade sites; DLSS FG wire/smear fixes. | `crates/larp-gpu/src/rr.rs`, `rr/convert.rs`, `dlss.rs`, `shaders/replace/*.compute.hlsl` |
+| **Dual-CCD Scheduling & DualSense** | Asymmetric **`split`** core placement for 16C+ dual-CCD CPUs (`CCD0` hot GPU cluster / `CCD1` background workers, `#6542`); priority uplift for submit/relay threads; **DualSense Bluetooth `L2 + X` fix** (resistance-aware trigger ceiling `0.85`/`0.92`, rising-edge button latching, dedicated async overlapped HID output writer thread, 4-bit BT sequence tag, `HISTORY = 128`); live F9 panel scaling (`50%–200%`). | `crates/larp-hle/src/modules/placement.rs`, `gameinput.rs`, `gameinput/playstation.rs`, `crates/larp-gpu/src/overlay.rs` |
+| **Perflog v3.2 (`LARP_LOG_PERF`)** | Zero-allocation background JSONL profiler (**schema v4**) using calibrated `rdtsc` timing: per-minute and per-hitch `gpu_busy`, `reflex_ms`, `rec_ms`/`rec_max`, RT sub-stage timing (`rt_b/u/r/blk`), `p_send`/`p_mip`, `tex_srv_placed`, `lists_peak`/`lists_waits`, unified WDDM allocation attribution (`heaps.rs`, D3D12MA, `placedrt`, `comm_by`), automatic bottleneck tagging, and guaranteed exit `summary` flush. | `crates/larp-gpu/src/perflog.rs`, `frame.rs`, `reflex.rs`, `lifecycle.rs` |
 
 ---
 
@@ -54,26 +54,22 @@ All measurements below were captured with **Perflog v3** during continuous real-
 
 **Test Platform:** AMD Ryzen 9 5950X (16C / 32T, Dual-CCD) · NVIDIA GeForce RTX 5070 12 GB (WDDM budget ~11.1 GB) · 64 GB DDR4 · Windows 11 x64 (`D3D12` Agility SDK `1.620.2`).
 
-| Metric | Round 3 Baseline (`1488×832` DLSS Balanced) | Round 4 Current (`1712×960` DLSS Quality — +32% render pixels) | Change |
-|---|---:|---:|---|
-| **Measured World Session** | 77 full min (`141,799` frames) | **109 full min (`201,400` frames)** | 2-hour continuous run, **0 crashes** |
-| **Memory Footprint (Peak VRAM / Shared)** | `10.6 GB` VRAM / `0.8 GB` shared | **`10.6–11.3 GB` VRAM / `0.9 GB` shared** | `0` VRAM spill events (`stream_budget = 4500`) |
-| **Average / Median FPS** | `29.59` / `29.90` | **`29.36`** / **`29.90`** | Holds 30 FPS cap even at DLSS Quality |
-| **1% Low FPS (avg)** | `25.59` | **`25.33`** | Stable at +32% higher render res |
-| **GPU Utilization (`gpu_busy`)** | `73.3%` avg (dense city `77–88%`) | **`80.9%` avg (dense city `95–98%`)** | CPU starvation eliminated |
-| **Draw Recording (`rec_ms` avg)** | `86.3 ms` total (`~11 ms`/thread) | **`45.5 ms` total (`5.5 ms`/thread)** | **-47% CPU recording cost** |
-| **RT/BVH Recording (`rt_ms` avg)** | `5.6–16.6 ms` (`74` hitches) | **`2.25 ms` (`22` hitches across 1.4× frames)** | **-79% RT hitch rate** |
-| **Prebuild Cache Misses (`rt_pre_miss`)** | `19.2`/hitch (peaks to `636`) | **`3.8`/hitch** | **-80% cache misses** |
-| **Submit Flush (`send_flush`) & SRV flips** | `3.4 ms` avg (peaks `39.9 ms`) | **`0.4 ms` avg** / `srv_ms = 0.1 ms` | **-88% submit overhead** |
-| **Upload Heap / Committed Alloc Stalls** | `17` hitches (peaks `100.8 ms`) | **`0` Upload / `0` `comm_made` stalls** | **Eliminated** |
-| **Texture Packer Traffic (2h total)** | `6,923 MB` moved | **`~132 MB` moved** | **-98% redundant copies** |
-| **Unit Tests & Validation** | — | **`1,747` passing (`1,099` `larp-gpu` + `648` `larp-hle`)**, `0` warnings, **`0` D3D12 Debug Layer errors** | Verified before release |
-
-> **Current GPU-side bottleneck (planned for Round 5):** At `2560×1440` DLSS Quality (`1712×960`) with Ultra RT Shadows on a 12 GB GPU, dense downtown areas now saturate the RTX 5070 (`95–98%` busy, ~`35–37 ms` GPU frame time, `10.6–11.3 GB` VRAM), occasionally triggering 64 MiB D3D12MA `TexHeap` WDDM allocation pauses (`88–145 ms`). Switching to DLSS Balanced (`1488×832`) keeps GPU headroom comfortable while maintaining the full Round 4 CPU gains.
+| Metric (Active World Minutes) | Round 4 (`1712×960` DLSS Quality) | Round 5.2 (4.6h run) | **Round 5.3 Current** | Change (5.2 -> 5.3) |
+|---|---:|---:|---:|---|
+| **Median / Mean FPS (30 cap)** | `29.90` / `29.36` | `29.70` / `29.01` | **`29.85` / `29.38`** (min `27.10`) | Min FPS **+3.8 FPS** |
+| **1% Low FPS (median / min)** | `25.33` avg | `24.10` / `13.30` | **`27.05` / `20.00`** | **+2.95** med / **+6.7** min |
+| **Frame Time `p95` / `p99`** | — | `37.0` / `41.5 ms` | **`34.0` / `37.0 ms`** | `p99` **-4.5 ms** |
+| **Hitches / Minute (`>= 45 ms`)** | — | `24.6 / min` | **`14.6 / min`** | **-41% hitches** |
+| **Worst Gameplay Frame** *(post-boot)* | `145 ms` (`TexHeap`) | `1008.2 ms` | **`109.3 ms`** | **9× lower worst spike** |
+| **Committed `tex_srv` Allocations** | — | `3,843 / min` (`480.7 s` kernel) | **`0.7 / min`** (`115,587` placed in Pool 4/3) | **-99.98%** |
+| **`lists_256` / `gpu_wait` Stalls** | — | `64` hitches (`46/46` = `lists_256`) | **`0` waits (`0.0 ms`, peak `330`/`512`)** | **-100% eliminated** |
+| **CPU `prep` (`mip` / `send`)** | `4.5+ ms` | `4.50 ms` (`0.70` / `2.10`) | **`3.75 ms` (`0.50` / `1.65`)** | **-17% submit-thread CPU** |
+| **Memory Footprint (Median VRAM / Shared)** | `10.6–11.3 GB` / `0.9 GB` | `10.32 GB` / `1.11 GB` | **`10.06 GB` / `1.08 GB`** | **-263 MB VRAM**, 0 spills |
+| **Unit & Hardware Validation** | `1,747` tests | `2,076` tests + 7 GPU debug tests | **`2,112` unit tests (`1,206` `larp-gpu` + `668` `larp-hle` + `238` `larp`) + `24/24` RTX 5070 D3D12 Debug Layer tests** | **0 failures, 0 Debug Layer errors** |
 
 ---
 
-## Perflog v3 Telemetry
+## Perflog v3.2 Telemetry (Schema v4)
 
 Enable the built-in low-overhead JSONL profiler with a single environment variable:
 
@@ -85,10 +81,10 @@ $env:LARP_LOG_PERF = "1"                # writes logs\perf-YYYYMMDD-HHMMSS.jsonl
 ```
 
 Each log contains:
-1. A **`start`** metadata record (schema `3`, CPU topology, GPU/VRAM budget, resolution, upscaler/RR/FG/Reflex modes, active optimization flags).
-2. **`hitch`** events (rate-limited to 4/sec) with automatic bottleneck tagging (`draw_record`, `mip_upload`, `rt_build`, `heap_alloc`, `cpu_send`, `gpu_bound`, `gpu_wait`, `vram_spill`, `pipeline_compile`) and exact sub-millisecond breakdowns.
-3. **`minute`** summaries covering every 60-second window (FPS, p50/p95/p99, 1% low, `gpu_busy`, `reflex_ms`, average CPU/RT/mip/send costs, WDDM heap creation counts, VRAM/shared memory).
-4. A **`summary`** block flushed reliably on exit (`WM_CLOSE` / console handler / process teardown) containing session totals and the top worst hitches.
+1. **`start` & `env`** metadata records (schema `4`, CPU topology, GPU/VRAM budget, `lists_cap`, active optimization flags).
+2. **`hitch`** events (rate-limited to 4/sec) with automatic bottleneck tagging (`draw_record`, `mip_upload`, `rt_build`, `heap_alloc`, `cpu_prep`, `cpu_send`, `title_cpu`, `gpu_bound`, `gpu_wait`, `vram_spill`, `pipeline_compile`), RT sub-stage split (`rt_b/u/r/blk`), `comm_by`, and exact sub-millisecond breakdowns.
+3. **`minute`** summaries covering every 60-second window (FPS, p50/p95/p99, 1% low, `gpu_busy`, `reflex_ms`, CPU/RT/mip/send costs, `tex_srv_placed`/`tex_srv_small_placed`, `lists_peak`/`lists_waits`, WDDM heap creation counts, VRAM/shared memory).
+4. A **`summary`** block flushed reliably on exit (`WM_CLOSE` / `lifecycle::end()` / process teardown) containing session totals and the top worst hitches.
 
 ---
 
@@ -104,7 +100,9 @@ Veloce preserves `larp.exe`, `settings.ini`, `options.ini`, and all `LARP_*` env
 | `LARP_DESCRIPTOR_STRIPES` | `2` (256 hashed) | Host descriptor heap stripe strategy (`0`=64, `1`=128, `2`=256 hashed). |
 | `LARP_COPY_MEMO` | `1` (on) | 256-slot per-thread descriptor copy memoization during draw recording. |
 | `LARP_RR_REACTIVE` | `0` (off) | Opt-in pre-exposure reactive mask for DLSS Ray Reconstruction (kept off by default to prevent sunlit shadow history resets). |
-| `LARP_DLSS_KEEP_SR` | `1` (on `>= 10 GiB` GPUs) | Keeps DLSS Super Resolution resident while Ray Reconstruction is active to eliminate cutscene re-init stalls. |
+| `LARP_DLSS_KEEP_SR` | `0` on `<= 12 GiB` (`1` on `>= 16 GiB`) | Keeps DLSS Super Resolution resident alongside Ray Reconstruction (`0` saves `~288 MB` VRAM on 12 GB GPUs). |
+| `LARP_TITLE_TEXTURES_IN_HEAPS` | `1` (on) | Places title SRV textures `<= 16 MiB` into immovable D3D12MA Pools 3/4 (`0` reverts to committed resources). |
+| `LARP_COMMITTED_RT_PLACED_TEST` | `1` (on NVIDIA Windows) | Places committed render targets in dedicated heaps (`#4573`, 3× -> 1× VRAM overhead). |
 | `LARP_TEX_COMPACT` | `0` (`1` recommended on 12 GB) | Enables the bounded D3D12MA texture packer to reclaim fragmented VRAM heaps. |
 
 In-game hotkeys: **`F10`** opens the Settings / Language / live Controls overlay; **`F7`** toggles First-Person view.

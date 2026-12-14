@@ -350,6 +350,8 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE)
 }
 
+const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
+
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
@@ -364,7 +366,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,
             &mut code,
             Some(&mut errors),
@@ -819,7 +821,7 @@ mod clamp_shader_tests {
                 None,
                 s!("main"),
                 s!("cs_5_1"),
-                0,
+                super::D3DCOMPILE_OPTIMIZATION_LEVEL3,
                 0,
                 &mut code,
                 Some(&mut errors),

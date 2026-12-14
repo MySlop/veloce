@@ -63,14 +63,18 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// buffers are committed).
 /// - `Large` (>= 14 GiB budget, 16-32 GB VRAM): 128 MiB heaps for chunked and
 ///   transient buckets, 16 MiB for permanent small buffers.
-/// - `Mid` (10..14 GiB budget, 12 GB VRAM): 32 MiB heaps matching `MOST` so
-///   tail waste and empty spares stay 4x smaller without forcing committed
-///   fallbacks.
+/// - `Mid` (10..14 GiB budget, 12 GB VRAM): right-sized per bucket (8 MiB for
+///   256 KiB RT positions and persistent RT buffers, 16 MiB for 64 KiB RT
+///   structures and 4 MiB geometry, 4 MiB for persistent, 32 MiB for RT AS
+///   slabs/TLASes, transient RT, and large copies) so tail waste and empty
+///   spares stay small without forcing committed fallbacks on > 8 MiB TLASes.
 /// - `Small` (< 10 GiB budget, <= 8 GB VRAM): 4-16 MiB heaps so permanent and
 ///   long-lived allocations cannot pin or Swiss-cheese streaming geometry heaps.
 const HEAP: u64 = 128 << 20;
 const HEAP_UPLOAD: u64 = 64 << 20;
 const HEAP_MID: u64 = 32 << 20;
+const HEAP_MID_GEOMETRY: u64 = 16 << 20;
+const HEAP_MID_CHUNKED: u64 = 16 << 20;
 const HEAP_SMALL_CHUNKED: u64 = 8 << 20;
 const HEAP_SMALL_TRANSIENT: u64 = 16 << 20;
 const HEAP_SMALL_PERSISTENT: u64 = 4 << 20;
@@ -78,8 +82,16 @@ const HEAP_LARGE_PERSISTENT: u64 = 16 << 20;
 const HEAP_SMALL_COPIES: u64 = 8 << 20;
 const COPIES_SMALL_MOST: u64 = 256 << 10;
 const MOST: u64 = 32 << 20;
+/// Headroom below `cardmem::Figures::target()` within which `Place::Card`
+/// empty spare heaps are reclaimed to WDDM immediately (`effective_spare = 0`).
+const CARD_PRESSURE_HEADROOM: u64 = 256 << 20;
 /// Grace period before an excess empty heap is released by [`sweep_idle`].
 const IDLE_GRACE: Duration = Duration::from_secs(15);
+/// Shorter grace period under VRAM pressure for hot RT buckets
+/// (`CardRtTransient`, `CardRtStructures`) so temporary VRAM blips do not
+/// destroy empty heaps between frames and immediately trigger 40-50+ ms
+/// synchronous `CreateHeap` stalls on the next frame.
+const PRESSURE_RT_GRACE: Duration = Duration::from_secs(6);
 /// Hard ceiling on excess empty heaps retained above `spare_limit` inside
 /// [`put_back`] so memory cannot grow unbounded between [`sweep_idle`] passes.
 const EXCESS_HARD_CAP: usize = 4;
@@ -125,9 +137,12 @@ enum Bucket {
     Upload = 9,
     ReadBack = 10,
     Shared = 11,
+    /// Long-lived RT kept decoded indices and live VRAM BLAS tables, isolated
+    /// from per-frame `CardRtTransient` so they never pin 32 MiB transient heaps.
+    CardRtPersistent = 12,
 }
 
-const BUCKETS: usize = 12;
+const BUCKETS: usize = 13;
 
 impl Bucket {
     fn place(self) -> crate::hostmem::Place {
@@ -140,17 +155,36 @@ impl Bucket {
     fn heap_size_for(self, tier: crate::cardmem::VramTier) -> u64 {
         use crate::cardmem::VramTier;
         match self {
-            Bucket::CardGeometry | Bucket::CardRtPositions | Bucket::CardRtStructures | Bucket::CardRtSlabs => {
-                match tier {
-                    VramTier::Small => HEAP_SMALL_CHUNKED,
-                    VramTier::Mid => HEAP_MID,
-                    VramTier::Large => HEAP,
-                }
-            }
+            Bucket::CardGeometry => match tier {
+                VramTier::Small => HEAP_SMALL_CHUNKED,
+                VramTier::Mid => HEAP_MID_GEOMETRY,
+                VramTier::Large => HEAP,
+            },
+            Bucket::CardRtPositions => match tier {
+                VramTier::Small | VramTier::Mid => HEAP_SMALL_CHUNKED,
+                VramTier::Large => HEAP,
+            },
+            Bucket::CardRtStructures => match tier {
+                VramTier::Small => HEAP_SMALL_CHUNKED,
+                VramTier::Mid => HEAP_MID_CHUNKED,
+                VramTier::Large => HEAP,
+            },
+            // Acceleration-structure buffers (`> 64 KiB`, including per-frame
+            // TLASes) can exceed 8 MiB; keep 16 MiB on `Small` and 32 MiB on
+            // `Mid` so TLAS builds never fall back to `CreateCommittedResource`.
+            Bucket::CardRtSlabs => match tier {
+                VramTier::Small => HEAP_SMALL_TRANSIENT,
+                VramTier::Mid => HEAP_MID,
+                VramTier::Large => HEAP,
+            },
             Bucket::CardRtTransient => match tier {
                 VramTier::Small => HEAP_SMALL_TRANSIENT,
                 VramTier::Mid => HEAP_MID,
                 VramTier::Large => HEAP,
+            },
+            Bucket::CardRtPersistent => match tier {
+                VramTier::Small | VramTier::Mid => HEAP_SMALL_CHUNKED,
+                VramTier::Large => HEAP_LARGE_PERSISTENT,
             },
             // Uploaded buffer copies (`Pool::Copies`) must place every buffer
             // up to `MOST` (32 MiB) across all VRAM tiers (`shadow.rs`), so
@@ -168,8 +202,8 @@ impl Bucket {
                 VramTier::Mid | VramTier::Large => HEAP_LARGE_PERSISTENT,
             },
             Bucket::CardPersistent => match tier {
-                VramTier::Small => HEAP_SMALL_PERSISTENT,
-                VramTier::Mid | VramTier::Large => HEAP_LARGE_PERSISTENT,
+                VramTier::Small | VramTier::Mid => HEAP_SMALL_PERSISTENT,
+                VramTier::Large => HEAP_LARGE_PERSISTENT,
             },
             // Placed upload buffers use 64 MiB system-RAM heaps (zero VRAM cost)
             // so 16 MiB staging arenas pack 4-per-heap with half the `CreateHeap`
@@ -186,15 +220,31 @@ impl Bucket {
     fn most_size_for(self, tier: crate::cardmem::VramTier) -> u64 {
         use crate::cardmem::VramTier;
         match self {
-            Bucket::CardGeometry | Bucket::CardRtPositions | Bucket::CardRtStructures | Bucket::CardRtSlabs => {
-                match tier {
-                    VramTier::Small => HEAP_SMALL_CHUNKED,
-                    VramTier::Mid | VramTier::Large => MOST,
-                }
-            }
+            Bucket::CardGeometry => match tier {
+                VramTier::Small => HEAP_SMALL_CHUNKED,
+                VramTier::Mid => HEAP_MID_GEOMETRY,
+                VramTier::Large => MOST,
+            },
+            Bucket::CardRtPositions => match tier {
+                VramTier::Small | VramTier::Mid => HEAP_SMALL_CHUNKED,
+                VramTier::Large => MOST,
+            },
+            Bucket::CardRtStructures => match tier {
+                VramTier::Small => HEAP_SMALL_CHUNKED,
+                VramTier::Mid => HEAP_MID_CHUNKED,
+                VramTier::Large => MOST,
+            },
+            Bucket::CardRtSlabs => match tier {
+                VramTier::Small => HEAP_SMALL_TRANSIENT,
+                VramTier::Mid | VramTier::Large => MOST,
+            },
             Bucket::CardRtTransient => match tier {
                 VramTier::Small => HEAP_SMALL_TRANSIENT,
                 VramTier::Mid | VramTier::Large => MOST,
+            },
+            Bucket::CardRtPersistent => match tier {
+                VramTier::Small | VramTier::Mid => HEAP_SMALL_CHUNKED,
+                VramTier::Large => HEAP_LARGE_PERSISTENT,
             },
             Bucket::CardCopies => MOST,
             Bucket::CardCopiesSmall => COPIES_SMALL_MOST,
@@ -203,8 +253,8 @@ impl Bucket {
                 VramTier::Mid | VramTier::Large => HEAP_LARGE_PERSISTENT,
             },
             Bucket::CardPersistent => match tier {
-                VramTier::Small => HEAP_SMALL_PERSISTENT,
-                VramTier::Mid | VramTier::Large => HEAP_LARGE_PERSISTENT,
+                VramTier::Small | VramTier::Mid => HEAP_SMALL_PERSISTENT,
+                VramTier::Large => HEAP_LARGE_PERSISTENT,
             },
             Bucket::Upload | Bucket::ReadBack | Bucket::Shared => MOST,
         }
@@ -215,21 +265,25 @@ impl Bucket {
     }
 
     /// Number of empty spare heaps kept to absorb frame-boundary churn.
-    /// System-RAM upload/readback buckets keep 2-6 spares (zero VRAM cost) to
-    /// prevent `CreateHeap`/`DestroyHeap` spikes during streaming bursts.
+    /// System-RAM upload keeps 4 spares (256 MiB, zero VRAM cost) and readback
+    /// keeps 2 spares (64 MiB) to eliminate synchronous upload `CreateHeap`
+    /// stalls during streaming bursts.
     /// On `Mid`/`Large` (>= 10 GiB) cards, RT buckets keep warm spares
     /// (`CardRtPositions`/`CardRtStructures`/`CardRtSlabs`: 1, `CardRtTransient`: 2)
     /// to eliminate synchronous `CreateHeap` hitches across zone transitions
-    /// while keeping `Small` cards unchanged (`0`/`1`).
+    /// while keeping `Small` cards unchanged (`0`/`1`). Under VRAM pressure
+    /// ([`effective_spare_limit_for`]), non-hot `Place::Card` buckets drop to
+    /// `0` while per-frame RT pools retain at most `1` warm spare.
     const fn spare_limit_for(self, tier: crate::cardmem::VramTier) -> usize {
         use crate::cardmem::VramTier;
         match self {
-            Bucket::Upload => 6,
+            Bucket::Upload => 4,
             Bucket::ReadBack => 2,
             Bucket::CardGeometry
             | Bucket::CardCopies
             | Bucket::CardCopiesSmall
             | Bucket::CardStreamScratch
+            | Bucket::CardRtPersistent
             | Bucket::Shared => 1,
             Bucket::CardRtTransient => match tier {
                 VramTier::Small => 1,
@@ -247,6 +301,62 @@ impl Bucket {
 
     fn spare_limit(self) -> usize {
         self.spare_limit_for(crate::cardmem::vram_tier())
+    }
+
+    /// Effective spare limit during [`sweep_idle`]: under VRAM pressure,
+    /// releases all empty spares on bulk/cold `Place::Card` buckets (`0`),
+    /// keeps at most `1` warm spare on per-frame hot RT pools
+    /// (`CardRtPositions`/`CardRtStructures`/`CardRtTransient`) to prevent
+    /// 40+ ms WDDM `CreateHeap` stalls mid-frame, and preserves PC-RAM spares.
+    fn effective_spare_limit_for(self, tier: crate::cardmem::VramTier, card_pressure: bool) -> usize {
+        if card_pressure && self.place() == crate::hostmem::Place::Card {
+            match self {
+                Bucket::CardRtPositions | Bucket::CardRtStructures | Bucket::CardRtTransient => {
+                    self.spare_limit_for(tier).min(1)
+                }
+                _ => 0,
+            }
+        } else {
+            self.spare_limit_for(tier)
+        }
+    }
+
+    /// Idle grace before releasing excess empty heaps during [`sweep_idle`]:
+    /// full [`IDLE_GRACE`] (15 s) off pressure; under VRAM pressure, `0 s` for
+    /// cold/bulk buckets and [`PRESSURE_RT_GRACE`] (6 s) for hot RT pools
+    /// (`CardRtTransient` / `CardRtStructures`) so transient blips do not
+    /// destroy empty heaps between frames and immediately stall on `CreateHeap`.
+    const fn sweep_grace(self, pressure: bool) -> Duration {
+        if !pressure {
+            IDLE_GRACE
+        } else {
+            match self {
+                Bucket::CardRtTransient | Bucket::CardRtStructures => PRESSURE_RT_GRACE,
+                _ => Duration::ZERO,
+            }
+        }
+    }
+
+    /// WDDM residency priority for newly created heaps of this bucket.
+    /// - `Critical` (`HIGH`): RT structures/transient/slabs/positions/persistent,
+    ///   persistent buffers, and GPU-detile scratch.
+    /// - `Elevated` (above WDDM `NORMAL`, below `Critical`): active geometry
+    ///   and uploaded buffer copies so WDDM trims cold streamed textures first
+    ///   and never pages hot vertex/index buffers across PCIe into shared RAM.
+    /// - `Low`: system-RAM upload, read-back, and shared staging heaps.
+    const fn residency_priority(self) -> Option<crate::residency::Priority> {
+        use crate::residency::Priority;
+        match self {
+            Bucket::CardRtTransient
+            | Bucket::CardRtStructures
+            | Bucket::CardRtSlabs
+            | Bucket::CardRtPersistent
+            | Bucket::CardPersistent
+            | Bucket::CardRtPositions
+            | Bucket::CardStreamScratch => Some(Priority::Critical),
+            Bucket::CardCopies | Bucket::CardCopiesSmall | Bucket::CardGeometry => Some(Priority::Elevated),
+            Bucket::Upload | Bucket::ReadBack | Bucket::Shared => Some(Priority::Low),
+        }
     }
 
     fn properties(self) -> D3D12_HEAP_PROPERTIES {
@@ -568,9 +678,8 @@ impl<T: Clone> Pool<T> {
     }
 
     /// Releases excess empty heaps past `spare_limit` once idle for at least
-    /// [`IDLE_GRACE`], or immediately when `over_target` is true (oldest idle
-    /// heaps released first so the freshest spares survive).
-    fn sweep_idle_at(&mut self, spare_limit: usize, over_target: bool, now: Instant) -> Vec<Heap<T>> {
+    /// `grace` (oldest idle heaps released first so the freshest spares survive).
+    fn sweep_idle_at(&mut self, spare_limit: usize, grace: Duration, now: Instant) -> Vec<Heap<T>> {
         let empty_count = self
             .heaps
             .iter()
@@ -592,7 +701,7 @@ impl<T: Clone> Pool<T> {
         let excess = empties.len().saturating_sub(spare_limit);
         let mut released = Vec::new();
         for (i, since) in empties.into_iter().take(excess) {
-            if (over_target || now.saturating_duration_since(since) >= IDLE_GRACE)
+            if now.saturating_duration_since(since) >= grace
                 && let Some(h) = self.heaps[i].take()
             {
                 released.push(h);
@@ -616,19 +725,6 @@ pub(crate) static CARD_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-
-thread_local! {
-    /// Per-thread count of buffers successfully placed in our buffer heaps,
-    /// used by `staging::Want::make` to distinguish placed upload buffers
-    /// from synchronous `CreateCommittedResource` fallbacks for perflog v3.
-    static PLACED_THIS_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Returns the calling thread's cumulative placed-buffer count.
-#[inline]
-pub(crate) fn placed_on_thread() -> u64 {
-    PLACED_THIS_THREAD.with(std::cell::Cell::get)
-}
 
 fn pool(bucket: Bucket) -> std::sync::MutexGuard<'static, Pool> {
     POOLS[bucket as usize].lock().unwrap_or_else(|e| e.into_inner())
@@ -725,15 +821,9 @@ fn take(device: &ID3D12Device, bucket: Bucket, len: u64) -> Option<(ID3D12Heap, 
                 return Err(made.err().map(|err| err.code()));
             };
             crate::hostmem::heap_of_pieces(bucket.place(), heap_bytes);
-            crate::residency::set_heap(
-                device,
-                &heap,
-                if bucket.place() == crate::hostmem::Place::Card {
-                    crate::residency::Priority::Critical
-                } else {
-                    crate::residency::Priority::Low
-                },
-            );
+            if let Some(priority) = bucket.residency_priority() {
+                crate::residency::set_heap(device, &heap, priority);
+            }
             crate::host::name(&heap, || "a heap of placed buffers".into());
             Ok(heap)
         },
@@ -786,8 +876,17 @@ fn put_back(bucket: Bucket, heap: usize, at: u64, len: u64) {
     }
 }
 
+/// Whether card-local empty spares should be reclaimed immediately (`spare = 0`):
+/// true when `over_target` is already reported or DXGI VRAM usage is within
+/// [`CARD_PRESSURE_HEADROOM`] (256 MiB) of `Figures::target()`.
+fn card_under_pressure(over_target: bool, figures: Option<crate::cardmem::Figures>) -> bool {
+    over_target || figures.is_some_and(|f| f.used.saturating_add(CARD_PRESSURE_HEADROOM) >= f.target())
+}
+
 /// Releases excess empty heaps past each bucket's `spare_limit` once idle for
-/// at least [`IDLE_GRACE`] (15 s), or immediately when `over_target` is true.
+/// at least [`IDLE_GRACE`] (15 s), or immediately when under VRAM pressure
+/// (reclaiming all `Place::Card` empty spares down to `0` when `over_target` or
+/// `used + 256 MiB >= target`).
 /// Safe to call periodically from the submit/idle maintenance pass; never
 /// acquires `GROW_LOCKS` and drops released D3D12 heaps outside `POOLS`.
 #[allow(dead_code)]
@@ -805,11 +904,18 @@ pub(crate) fn sweep_idle(over_target: bool) {
         Bucket::Upload,
         Bucket::ReadBack,
         Bucket::Shared,
+        Bucket::CardRtPersistent,
     ];
+    let card_pressure = card_under_pressure(over_target, crate::cardmem::last_figures());
+    let tier = crate::cardmem::vram_tier();
     let now = Instant::now();
     for bucket in ALL_BUCKETS {
+        let is_card = bucket.place() == crate::hostmem::Place::Card;
+        let pressure = if is_card { card_pressure } else { over_target };
+        let spare = bucket.effective_spare_limit_for(tier, card_pressure);
+        let grace = bucket.sweep_grace(pressure);
         let released = match POOLS[bucket as usize].try_lock() {
-            Ok(mut p) => p.sweep_idle_at(bucket.spare_limit(), over_target, now),
+            Ok(mut p) => p.sweep_idle_at(spare, grace, now),
             Err(_) => continue,
         };
         if !released.is_empty() {
@@ -918,6 +1024,22 @@ pub(crate) fn transient_buffer(
     buffer_in_bucket(device, Bucket::CardRtTransient, pool, size, len, state, flags)
 }
 
+/// Like [`buffer`], but explicitly places long-lived ray-tracing card buffers
+/// (e.g. kept decoded indices and the live VRAM BLAS table) into
+/// `Bucket::CardRtPersistent` instead of `Bucket::CardRtTransient` so they
+/// never pin 32 MiB per-frame transient heaps.
+#[track_caller]
+pub(crate) fn persistent_rt_buffer(
+    device: &ID3D12Device,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Option<ID3D12Resource> {
+    let len = size.max(1).next_multiple_of(STEP);
+    buffer_in_bucket(device, Bucket::CardRtPersistent, pool, size, len, state, flags)
+}
+
 #[track_caller]
 fn buffer_in_bucket(
     device: &ID3D12Device,
@@ -983,7 +1105,6 @@ fn buffer_in_bucket(
     // Counted while taken; a lost piece stays counted, as it stays taken.
     crate::hostmem::piece(pool, bucket.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
-    PLACED_THIS_THREAD.with(|c| c.set(c.get().wrapping_add(1)));
     Some(buffer)
 }
 
@@ -1334,16 +1455,67 @@ mod tests {
     }
 
     #[test]
-    fn mid_vram_tier_uses_32_mib_card_heaps_without_shrinking_max_piece() {
+    fn mid_vram_tier_right_sizes_card_heaps_and_keeps_max_piece_bounded() {
         use crate::cardmem::VramTier;
-        for b in [
+        const ALL: [Bucket; BUCKETS] = [
             Bucket::CardGeometry,
-            Bucket::CardCopies,
             Bucket::CardRtPositions,
             Bucket::CardRtStructures,
             Bucket::CardRtSlabs,
             Bucket::CardRtTransient,
-        ] {
+            Bucket::CardCopies,
+            Bucket::CardCopiesSmall,
+            Bucket::CardStreamScratch,
+            Bucket::CardPersistent,
+            Bucket::Upload,
+            Bucket::ReadBack,
+            Bucket::Shared,
+            Bucket::CardRtPersistent,
+        ];
+        assert_eq!(Bucket::CardRtPersistent as usize, 12);
+        for b in ALL {
+            for tier in [VramTier::Small, VramTier::Mid, VramTier::Large] {
+                assert!(
+                    b.most_size_for(tier) <= b.heap_size_for(tier),
+                    "{b:?} {tier:?}: most > heap"
+                );
+            }
+        }
+        // Right-sized Mid (12 GB) buckets: 8 MiB RT positions & RT persistent, 16 MiB RT structures & geometry,
+        // 32 MiB RT AS slabs/TLASes & transient RT, 4 MiB persistent.
+        assert_eq!(Bucket::CardRtPositions.heap_size_for(VramTier::Small), HEAP_SMALL_CHUNKED);
+        assert_eq!(Bucket::CardRtPositions.heap_size_for(VramTier::Mid), HEAP_SMALL_CHUNKED);
+        assert_eq!(Bucket::CardRtPositions.most_size_for(VramTier::Mid), HEAP_SMALL_CHUNKED);
+        assert_eq!(Bucket::CardRtPositions.heap_size_for(VramTier::Large), HEAP);
+        assert_eq!(Bucket::CardRtPositions.most_size_for(VramTier::Large), MOST);
+
+        assert_eq!(Bucket::CardRtStructures.heap_size_for(VramTier::Small), HEAP_SMALL_CHUNKED);
+        assert_eq!(Bucket::CardRtStructures.most_size_for(VramTier::Small), HEAP_SMALL_CHUNKED);
+        assert_eq!(Bucket::CardRtStructures.heap_size_for(VramTier::Mid), HEAP_MID_CHUNKED);
+        assert_eq!(Bucket::CardRtStructures.most_size_for(VramTier::Mid), HEAP_MID_CHUNKED);
+        assert_eq!(Bucket::CardRtStructures.heap_size_for(VramTier::Large), HEAP);
+        assert_eq!(Bucket::CardRtStructures.most_size_for(VramTier::Large), MOST);
+
+        assert_eq!(Bucket::CardRtPersistent.heap_size_for(VramTier::Small), HEAP_SMALL_CHUNKED);
+        assert_eq!(Bucket::CardRtPersistent.most_size_for(VramTier::Small), HEAP_SMALL_CHUNKED);
+        assert_eq!(Bucket::CardRtPersistent.heap_size_for(VramTier::Mid), HEAP_SMALL_CHUNKED);
+        assert_eq!(Bucket::CardRtPersistent.most_size_for(VramTier::Mid), HEAP_SMALL_CHUNKED);
+        assert_eq!(Bucket::CardRtPersistent.heap_size_for(VramTier::Large), HEAP_LARGE_PERSISTENT);
+        assert_eq!(Bucket::CardRtPersistent.most_size_for(VramTier::Large), HEAP_LARGE_PERSISTENT);
+        assert_eq!(Bucket::CardRtPersistent.spare_limit_for(VramTier::Small), 1);
+        assert_eq!(Bucket::CardRtPersistent.spare_limit_for(VramTier::Mid), 1);
+        assert_eq!(Bucket::CardRtPersistent.spare_limit_for(VramTier::Large), 1);
+        assert_eq!(Bucket::CardRtSlabs.heap_size_for(VramTier::Small), HEAP_SMALL_TRANSIENT);
+        assert_eq!(Bucket::CardRtSlabs.most_size_for(VramTier::Small), HEAP_SMALL_TRANSIENT);
+        assert_eq!(Bucket::CardRtSlabs.heap_size_for(VramTier::Mid), HEAP_MID);
+        assert_eq!(Bucket::CardRtSlabs.most_size_for(VramTier::Mid), MOST);
+        assert_eq!(Bucket::CardRtSlabs.heap_size_for(VramTier::Large), HEAP);
+        assert_eq!(Bucket::CardRtSlabs.most_size_for(VramTier::Large), MOST);
+        assert_eq!(Bucket::CardGeometry.heap_size_for(VramTier::Mid), HEAP_MID_GEOMETRY);
+        assert_eq!(Bucket::CardGeometry.most_size_for(VramTier::Mid), HEAP_MID_GEOMETRY);
+        assert_eq!(Bucket::CardGeometry.heap_size_for(VramTier::Large), HEAP);
+        assert_eq!(Bucket::CardGeometry.most_size_for(VramTier::Large), MOST);
+        for b in [Bucket::CardCopies, Bucket::CardRtTransient] {
             assert_eq!(b.heap_size_for(VramTier::Mid), HEAP_MID, "{b:?}");
             assert_eq!(b.most_size_for(VramTier::Mid), MOST, "{b:?}");
             assert_eq!(b.heap_size_for(VramTier::Large), HEAP, "{b:?}");
@@ -1357,13 +1529,15 @@ mod tests {
         assert_eq!(Bucket::CardStreamScratch.heap_size_for(VramTier::Small), HEAP_SMALL_CHUNKED);
         assert_eq!(Bucket::CardStreamScratch.heap_size_for(VramTier::Mid), HEAP_LARGE_PERSISTENT);
         assert_eq!(Bucket::CardRtTransient.heap_size_for(VramTier::Small), HEAP_SMALL_TRANSIENT);
-        assert_eq!(Bucket::CardPersistent.heap_size_for(VramTier::Mid), HEAP_LARGE_PERSISTENT);
+        assert_eq!(Bucket::CardPersistent.heap_size_for(VramTier::Mid), HEAP_SMALL_PERSISTENT);
+        assert_eq!(Bucket::CardPersistent.most_size_for(VramTier::Mid), HEAP_SMALL_PERSISTENT);
+        assert_eq!(Bucket::CardPersistent.heap_size_for(VramTier::Large), HEAP_LARGE_PERSISTENT);
         assert_eq!(Bucket::Upload.heap_size_for(VramTier::Small), HEAP_UPLOAD);
         assert_eq!(Bucket::Upload.heap_size_for(VramTier::Mid), HEAP_UPLOAD);
         assert_eq!(Bucket::Upload.heap_size_for(VramTier::Large), HEAP_UPLOAD);
         assert_eq!(Bucket::ReadBack.heap_size_for(VramTier::Mid), MOST);
         assert_eq!(Bucket::Shared.heap_size_for(VramTier::Mid), MOST);
-        assert_eq!(Bucket::Upload.spare_limit_for(VramTier::Mid), 6);
+        assert_eq!(Bucket::Upload.spare_limit_for(VramTier::Mid), 4);
         assert_eq!(Bucket::ReadBack.spare_limit_for(VramTier::Mid), 2);
         assert_eq!(Bucket::CardCopies.spare_limit_for(VramTier::Mid), 1);
         assert_eq!(Bucket::CardCopiesSmall.spare_limit_for(VramTier::Mid), 1);
@@ -1415,7 +1589,7 @@ mod tests {
         use crate::cardmem::VramTier;
         for tier in [VramTier::Small, VramTier::Mid, VramTier::Large] {
             assert_eq!(Bucket::Upload.heap_size_for(tier), 64 << 20);
-            assert_eq!(Bucket::Upload.spare_limit_for(tier), 6);
+            assert_eq!(Bucket::Upload.spare_limit_for(tier), 4);
             assert_eq!(Bucket::CardPersistent.spare_limit_for(tier), 0);
         }
         assert_eq!(Bucket::CardRtPositions.spare_limit_for(VramTier::Small), 0);
@@ -1425,6 +1599,121 @@ mod tests {
             assert_eq!(Bucket::CardRtPositions.spare_limit_for(tier), 1);
             assert_eq!(Bucket::CardRtStructures.spare_limit_for(tier), 1);
             assert_eq!(Bucket::CardRtTransient.spare_limit_for(tier), 2);
+        }
+    }
+
+    #[test]
+    fn card_pressure_reclaims_all_card_spares_and_preserves_pc_spares() {
+        use crate::cardmem::{Figures, VramTier};
+        let budget = 11_050 << 20;
+        let base = Figures { budget, system: budget, used: 0 };
+        let target = base.target();
+
+        assert!(card_under_pressure(true, None));
+        assert!(!card_under_pressure(false, None));
+        assert!(!card_under_pressure(
+            false,
+            Some(Figures { used: target - CARD_PRESSURE_HEADROOM - 1, ..base })
+        ));
+        assert!(card_under_pressure(
+            false,
+            Some(Figures { used: target - CARD_PRESSURE_HEADROOM, ..base })
+        ));
+        assert!(card_under_pressure(
+            false,
+            Some(Figures { used: target + 1, ..base })
+        ));
+
+        for b in [
+            Bucket::CardGeometry,
+            Bucket::CardRtSlabs,
+            Bucket::CardRtPersistent,
+            Bucket::CardCopies,
+            Bucket::CardCopiesSmall,
+            Bucket::CardStreamScratch,
+            Bucket::CardPersistent,
+        ] {
+            assert_eq!(b.effective_spare_limit_for(VramTier::Mid, true), 0, "{b:?}");
+            assert_eq!(b.effective_spare_limit_for(VramTier::Large, true), 0, "{b:?}");
+            assert_eq!(b.sweep_grace(true), Duration::ZERO, "{b:?}");
+            assert_eq!(b.sweep_grace(false), IDLE_GRACE, "{b:?}");
+        }
+        // Per-frame hot RT pools keep at most 1 warm spare on Mid/Large under pressure.
+        for b in [Bucket::CardRtPositions, Bucket::CardRtStructures, Bucket::CardRtTransient] {
+            assert_eq!(b.effective_spare_limit_for(VramTier::Mid, true), 1, "{b:?}");
+            assert_eq!(b.effective_spare_limit_for(VramTier::Large, true), 1, "{b:?}");
+            assert_eq!(b.sweep_grace(false), IDLE_GRACE, "{b:?}");
+        }
+        assert_eq!(Bucket::CardRtPositions.sweep_grace(true), Duration::ZERO);
+        assert_eq!(Bucket::CardRtStructures.sweep_grace(true), PRESSURE_RT_GRACE);
+        assert_eq!(Bucket::CardRtTransient.sweep_grace(true), PRESSURE_RT_GRACE);
+        assert_eq!(Bucket::CardRtPositions.effective_spare_limit_for(VramTier::Small, true), 0);
+        assert_eq!(Bucket::CardRtStructures.effective_spare_limit_for(VramTier::Small, true), 0);
+        assert_eq!(Bucket::CardRtTransient.effective_spare_limit_for(VramTier::Small, true), 1);
+        assert_eq!(Bucket::Upload.effective_spare_limit_for(VramTier::Mid, true), 4);
+        assert_eq!(Bucket::ReadBack.effective_spare_limit_for(VramTier::Mid, true), 2);
+        assert_eq!(Bucket::Shared.effective_spare_limit_for(VramTier::Mid, true), 1);
+
+        // Sweeping a bulk Card bucket under pressure with effective spare 0 releases every empty heap immediately.
+        let t0 = Instant::now();
+        let mut pool: Pool<u32> = Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) };
+        for id in 0..3u32 {
+            pool.install(id, HEAP_MID, STEP, 0);
+            assert!(pool.give_back_at(id as usize, 0, STEP, 2, || t0).is_none());
+        }
+        let released = pool.sweep_idle_at(
+            Bucket::CardCopies.effective_spare_limit_for(VramTier::Mid, true),
+            Bucket::CardCopies.sweep_grace(true),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(released.len(), 3);
+        assert!(pool.heaps.iter().flatten().next().is_none());
+
+        // Under pressure, hot RT pools (`CardRtTransient` / `CardRtStructures`) retain excess empty
+        // heaps for `PRESSURE_RT_GRACE` (6 s) before releasing down to their pressure spare limit.
+        let mut rt_pool: Pool<u32> = Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) };
+        for id in 0..3u32 {
+            rt_pool.install(id, HEAP_MID, STEP, 0);
+            assert!(rt_pool.give_back_at(id as usize, 0, STEP, 2, || t0).is_none());
+        }
+        let rt_spare = Bucket::CardRtTransient.effective_spare_limit_for(VramTier::Mid, true);
+        let rt_grace = Bucket::CardRtTransient.sweep_grace(true);
+        assert_eq!(rt_spare, 1);
+        assert_eq!(rt_grace, PRESSURE_RT_GRACE);
+        assert!(
+            rt_pool
+                .sweep_idle_at(rt_spare, rt_grace, t0 + PRESSURE_RT_GRACE - Duration::from_millis(1))
+                .is_empty(),
+            "hot RT excess must survive transient VRAM blips shorter than PRESSURE_RT_GRACE"
+        );
+        let released = rt_pool.sweep_idle_at(rt_spare, rt_grace, t0 + PRESSURE_RT_GRACE);
+        assert_eq!(released.len(), 2);
+        assert_eq!(rt_pool.heaps.iter().flatten().filter(|h| h.empty()).count(), rt_spare);
+    }
+
+    #[test]
+    fn residency_priority_keeps_copies_and_geometry_elevated_above_normal() {
+        use crate::residency::Priority;
+        for b in [
+            Bucket::CardRtTransient,
+            Bucket::CardRtStructures,
+            Bucket::CardRtSlabs,
+            Bucket::CardRtPersistent,
+            Bucket::CardPersistent,
+            Bucket::CardRtPositions,
+            Bucket::CardStreamScratch,
+        ] {
+            assert_eq!(b.residency_priority(), Some(Priority::Critical), "{b:?}");
+        }
+        for b in [Bucket::CardCopies, Bucket::CardCopiesSmall, Bucket::CardGeometry] {
+            assert_eq!(
+                b.residency_priority(),
+                Some(Priority::Elevated),
+                "{b:?} should stay Elevated above WDDM NORMAL streamed textures"
+            );
+        }
+        for b in [Bucket::Upload, Bucket::ReadBack, Bucket::Shared] {
+            assert_eq!(b.residency_priority(), Some(Priority::Low), "{b:?}");
         }
     }
 
@@ -1452,10 +1741,13 @@ mod tests {
         assert!(pool.heaps[5].is_none());
 
         // Before `IDLE_GRACE` expires for the oldest heap (t0), normal sweep releases nothing.
-        assert!(pool.sweep_idle_at(spare_limit, false, t0 + IDLE_GRACE - Duration::from_millis(1)).is_empty());
+        assert!(
+            pool.sweep_idle_at(spare_limit, IDLE_GRACE, t0 + IDLE_GRACE - Duration::from_millis(1))
+                .is_empty()
+        );
 
         // At `t0 + IDLE_GRACE + 1s`, heaps 0 (age 16s) and 1 (age 15s) expire; heaps 2..5 stay.
-        let released = pool.sweep_idle_at(spare_limit, false, t0 + IDLE_GRACE + Duration::from_secs(1));
+        let released = pool.sweep_idle_at(spare_limit, IDLE_GRACE, t0 + IDLE_GRACE + Duration::from_secs(1));
         let ids: Vec<u32> = released.iter().map(|h| h.heap).collect();
         assert_eq!(ids, vec![0, 1]);
 
@@ -1464,8 +1756,8 @@ mod tests {
         assert_eq!((reused, idx, at), (4, 4, 0));
         assert_eq!(pool.heaps[4].as_ref().unwrap().empty_since, None);
 
-        // Over target releases excess empty heaps immediately down to `spare_limit` (oldest first: heap 2).
-        let released = pool.sweep_idle_at(spare_limit, true, t0 + Duration::from_secs(6));
+        // Over target with zero grace releases excess empty heaps immediately down to `spare_limit` (oldest first: heap 2).
+        let released = pool.sweep_idle_at(spare_limit, Duration::ZERO, t0 + Duration::from_secs(6));
         assert_eq!(released.iter().map(|h| h.heap).collect::<Vec<_>>(), vec![2]);
         assert!(pool.heaps[3].as_ref().unwrap().empty());
         assert_eq!(pool.heaps.iter().flatten().filter(|h| h.empty()).count(), spare_limit);

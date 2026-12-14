@@ -326,6 +326,8 @@ struct File {
     /// `file`). One for `Io::Overlapped`, one for each worker for
     /// `Io::Handles` and `Io::Direct`, none for `Io::One`.
     others: Box<[OnceLock<Option<std::fs::File>>]>,
+    /// The file's length, asked of the host once ([`File::len`]).
+    len: OnceLock<u64>,
 }
 
 /// How files are read (`LARP_DSTORAGE_IO`).
@@ -376,7 +378,19 @@ impl File {
             id,
             io,
             others: (0..others).map(|_| OnceLock::new()).collect(),
+            len: OnceLock::new(),
         }
+    }
+
+    /// The file's length: asked of the host at the first read and kept. The
+    /// title's files are read-only archives, the same length while open;
+    /// caching avoids a per-read `metadata()` syscall/wineserver round trip.
+    fn len(&self) -> std::io::Result<u64> {
+        if let Some(&len) = self.len.get() {
+            return Ok(len);
+        }
+        let len = self.file.metadata()?.len();
+        Ok(*self.len.get_or_init(|| len))
     }
 
     /// Reads at `offset`; as [`FileExt::seek_read`].
@@ -2136,7 +2150,7 @@ fn check_file_range(request: &Request, size: usize) -> Result<(), HRESULT> {
     let Some(state) = source_file(request) else {
         return Ok(());
     };
-    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
+    let file_len = state.len().map_err(|error| from_win32(&error))?;
     if request
         .offset
         .checked_add(size as u64)
@@ -3851,6 +3865,9 @@ mod queue_tests {
         // A range that fits is still read, and its bytes still come back.
         let in_range = Request { offset: 1, source_size: 4, ..request };
         assert_eq!(read_file_bytes(&in_range).unwrap(), b"ello");
+        // The length was asked once and kept for the reads after.
+        // SAFETY: the file object made above, still alive.
+        assert_eq!(unsafe { &*file.cast_const().cast::<Instance<File>>() }.state.len.get(), Some(&5));
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }

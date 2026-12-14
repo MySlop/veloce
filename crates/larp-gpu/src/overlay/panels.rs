@@ -125,18 +125,23 @@ pub fn opacity() -> f32 {
 /// The panels' size and their letters' size, in percent (`u8::MAX` unread).
 static SCALE: AtomicU8 = AtomicU8::new(u8::MAX);
 
-fn percent(at: &AtomicU8, key: &str) -> f32 {
+fn percent_u32(at: &AtomicU8, key: &str) -> u32 {
     let mut p = at.load(Ordering::Relaxed);
     if p == u8::MAX {
         p = var(key).and_then(|v| v.trim().parse::<u32>().ok()).map_or(100, |v| v.clamp(50, 200) as u8);
         at.store(p, Ordering::Relaxed);
     }
-    f32::from(p) / 100.0
+    u32::from(p)
+}
+
+/// How much larger (or smaller) the panels are drawn than their own size, in percent (50..=200).
+pub(crate) fn scale_percent() -> u32 {
+    percent_u32(&SCALE, "panel_scale")
 }
 
 /// How much larger (or smaller) the panels are drawn than their own size.
 pub fn scale() -> f32 {
-    percent(&SCALE, "panel_scale")
+    scale_percent() as f32 / 100.0
 }
 
 /// Sets an option of the panels by its key in the menu's file, at once.

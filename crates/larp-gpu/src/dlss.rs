@@ -1216,15 +1216,17 @@ fn unpack_sizes(bits: u64) -> [u32; 4] {
 }
 
 /// Keep the DLSS Super Resolution feature resident in VRAM while DLSS Ray
-/// Reconstruction is active on 10+ GiB cards (`VramTier::Mid`/`Large`; set
-/// `LARP_DLSS_KEEP_SR=0` to free SR when RR runs, or `1` to force on 8 GB
-/// cards). Prevents synchronous NGX feature re-creation hitches on cutscenes
-/// and fades that briefly drop back from RR to SR (skuza-oss/vodka `f66e98a0`).
+/// Reconstruction is active on 14+ GiB cards (`VramTier::Large`; set
+/// `LARP_DLSS_KEEP_SR=1` to keep on 8-12 GB cards, or `0` to free on 16+ GB
+/// cards). On 12 GB (`VramTier::Mid`) freeing SR reclaims ~288 MB of VRAM
+/// while RR runs; on 16+ GB cards keeping SR prevents synchronous NGX feature
+/// re-creation hitches on cutscenes and fades that briefly drop back from RR
+/// to SR (skuza-oss/vodka `f66e98a0`).
 fn resolve_keep_sr_with_rr(override_val: Option<&str>, tier: crate::cardmem::VramTier) -> bool {
     match override_val.map(str::trim) {
         Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
         Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
-        _ => !matches!(tier, crate::cardmem::VramTier::Small),
+        _ => matches!(tier, crate::cardmem::VramTier::Large),
     }
 }
 
@@ -1671,6 +1673,15 @@ fn ensure_sr_feature(
     (feature, made_here)
 }
 
+fn rr_refused_for(ctx: &Context, wanted_render: [u32; 2], upscale: [u32; 2], auto_exposure: bool) -> bool {
+    let Some(Ok(map)) = crate::rr::map() else {
+        return false;
+    };
+    let packed = map.converts() || map.roughness == crate::rr::Roughness::Packed;
+    *ctx.rr_refused.lock().unwrap_or_else(|e| e.into_inner())
+        == Some((wanted_render, upscale, auto_exposure, packed))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ensure_rr_feature(
     ngx: &Ngx,
@@ -1976,7 +1987,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut rr_converted = false;
         let mut evaluated_rr = false;
         let safe_pre_exposure = sanitize_pre_exposure(pre_exposure);
-        let rr_guides = crate::rr::gather(list, render, upscale, ctx.flags, color_res, safe_pre_exposure);
+        let rr_can_run = ngx.rr_available
+            && crate::rr::ready()
+            && !rr_refused_for(ctx, wanted_render, upscale, auto_exposure);
+        let rr_guides = if rr_can_run {
+            crate::rr::gather(list, render, upscale, ctx.flags, color_res, safe_pre_exposure)
+        } else {
+            None
+        };
         crate::rr::gbuffer::advance_epoch();
         if let Some(guides) = rr_guides {
             rr_converted = guides.converted;
@@ -2052,7 +2070,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         if !evaluated_rr {
-            if !crate::rr::ready() {
+            if !rr_can_run || !crate::rr::ready() {
                 let idle_rr = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take();
                 drop(idle_rr);
                 crate::rr::release_guides();
@@ -2270,9 +2288,10 @@ mod tests {
         assert_eq!(super::sanitize_pre_exposure(4.0), 4.0);
 
         assert!(!super::resolve_keep_sr_with_rr(None, VramTier::Small));
-        assert!(super::resolve_keep_sr_with_rr(None, VramTier::Mid));
+        assert!(!super::resolve_keep_sr_with_rr(None, VramTier::Mid));
         assert!(super::resolve_keep_sr_with_rr(None, VramTier::Large));
         assert!(super::resolve_keep_sr_with_rr(Some("1"), VramTier::Small));
+        assert!(super::resolve_keep_sr_with_rr(Some("1"), VramTier::Mid));
         assert!(!super::resolve_keep_sr_with_rr(Some("0"), VramTier::Large));
         assert!(!super::resolve_keep_sr_with_rr(Some("off"), VramTier::Mid));
     }

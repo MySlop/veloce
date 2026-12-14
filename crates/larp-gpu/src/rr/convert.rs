@@ -30,6 +30,7 @@ pub(super) struct Kinds {
     pub rough_channel: u32,
     pub gloss: bool,
     pub specular: u32,
+    pub same_normal_rough: bool,
 }
 
 impl Kinds {
@@ -43,35 +44,43 @@ impl Kinds {
                 Specular::F0 => 1,
                 Specular::F0Squared => 2,
             },
+            same_normal_rough: map.normals == map.roughness_slot(),
         }
     }
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define SAME_NORMAL_ROUGH {}\n#define UNWRITTEN {:?}\n",
             u32::from(self.oct24),
             self.rough_channel,
             u32::from(self.gloss),
             self.specular,
+            u32::from(self.same_normal_rough),
             UNWRITTEN
         )
     }
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=17, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
+#define RS "RootConstants(num32BitConstants=23, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
     float nov;
     uint camera;
     float3 right;
-    float scale_x;
+    float inv_scale_x;
     float3 up;
-    float scale_y;
+    float inv_scale_y;
     float3 back;
     uint flags;
     float pre_exposure;
+    float inv_width;
+    float inv_height;
+    float hit_scale_x;
+    float hit_scale_y;
+    uint hit_max_x;
+    uint hit_max_y;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
@@ -126,14 +135,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         return;
     }
     uint hit_mode = flags & 3u;
-    float hit_distance = 0.0;
     if (hit_mode != 0u) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
-        uint2 hit_xy = (hit_size.x == width && hit_size.y == height)
+        uint2 hit_xy = (hit_max_x + 1u == width && hit_max_y + 1u == height)
             ? id.xy
-            : min(id.xy * hit_size / uint2(width, height), hit_size - 1);
+            : min(uint2((float)id.x * hit_scale_x, (float)id.y * hit_scale_y), uint2(hit_max_x, hit_max_y));
         float raw = hit_in[hit_xy].x;
+        float hit_distance;
         if (hit_mode == 1u) {
             // Full-res bilateral-upsampled reflection hit distance (`RGBA16F`):
             // sign bit encodes validity; abs(.x) is world-space distance in meters (10000.0 miss).
@@ -143,8 +150,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             // .x is world-space Euclidean distance in meters, < 0.0 on miss/untraced.
             hit_distance = (isfinite(raw) && raw > 0.0) ? min(raw, 10000.0) : 0.0;
         }
+        hit_out[id.xy] = hit_distance;
     }
-    hit_out[id.xy] = hit_distance;
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
@@ -172,7 +179,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     float length_squared = dot(n, n);
     n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+#if SAME_NORMAL_ROUGH
+    float roughness = saturate(normal_texel[ROUGH_CHANNEL]);
+#else
     float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+#endif
 #if GLOSS
     roughness = 1.0 - roughness;
 #endif
@@ -182,8 +193,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     float n_dot_v = nov;
     if (camera != 0) {
-        float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
-        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+        float2 ndc = float2(((float)id.x + 0.5) * inv_width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) * inv_height * 2.0);
+        float3 ray = normalize((ndc.x * inv_scale_x) * right + (ndc.y * inv_scale_y) * up - back);
         // Preserve signed N.V until EnvBRDFApprox2 applies abs() before saturate().
         n_dot_v = dot(n, -ray);
     }
@@ -269,7 +280,15 @@ fn concrete_float_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
 
 struct Targets {
     size: [u32; 2],
-    textures: [ID3D12Resource; 5],
+    core: [ID3D12Resource; 3],
+    hit: Option<ID3D12Resource>,
+    reactive: Option<ID3D12Resource>,
+}
+
+struct TargetSet {
+    core: [ID3D12Resource; 3],
+    hit: Option<ID3D12Resource>,
+    reactive: Option<ID3D12Resource>,
 }
 
 unsafe impl Send for Targets {}
@@ -356,24 +375,58 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
     Ok(texture)
 }
 
-fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 5], String> {
+fn targets(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    need_hit: bool,
+    need_reactive: bool,
+) -> Result<TargetSet, String> {
     let mut guard = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = guard.as_ref() && t.size == size {
-        return Ok(t.textures.clone());
+    if let Some(t) = guard.as_mut() && t.size == size {
+        if need_hit && t.hit.is_none() {
+            t.hit = Some(
+                create_texture(device, size, HIT_FORMAT)
+                    .map_err(|e| format!("failed creating {}x{} RR hit guide texture: {e}", size[0], size[1]))?,
+            );
+        }
+        if need_reactive && t.reactive.is_none() {
+            t.reactive = Some(
+                create_texture(device, size, REACTIVE_FORMAT)
+                    .map_err(|e| format!("failed creating {}x{} RR reactive guide texture: {e}", size[0], size[1]))?,
+            );
+        }
+        return Ok(TargetSet {
+            core: t.core.clone(),
+            hit: if need_hit { t.hit.clone() } else { None },
+            reactive: if need_reactive { t.reactive.clone() } else { None },
+        });
     }
-    let made = (|| -> windows::core::Result<[ID3D12Resource; 5]> {
-        Ok([
-            create_texture(device, size, FORMAT)?,
-            create_texture(device, size, FORMAT)?,
-            create_texture(device, size, FORMAT)?,
-            create_texture(device, size, HIT_FORMAT)?,
-            create_texture(device, size, REACTIVE_FORMAT)?,
-        ])
+    let made = (|| -> windows::core::Result<Targets> {
+        Ok(Targets {
+            size,
+            core: [
+                create_texture(device, size, FORMAT)?,
+                create_texture(device, size, FORMAT)?,
+                create_texture(device, size, FORMAT)?,
+            ],
+            hit: if need_hit { Some(create_texture(device, size, HIT_FORMAT)?) } else { None },
+            reactive: if need_reactive { Some(create_texture(device, size, REACTIVE_FORMAT)?) } else { None },
+        })
     })()
     .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))?;
-    tracing::info!(?size, "Ray Reconstruction: created 3x RGBA16F + R16F + R8_UNORM guide textures");
-    *guard = Some(Targets { size, textures: made.clone() });
-    Ok(made)
+    tracing::info!(
+        ?size,
+        hit = need_hit,
+        reactive = need_reactive,
+        "Ray Reconstruction: created 3x RGBA16F guide textures"
+    );
+    let out = TargetSet {
+        core: made.core.clone(),
+        hit: made.hit.clone(),
+        reactive: made.reactive.clone(),
+    };
+    *guard = Some(made);
+    Ok(out)
 }
 
 fn make_views(
@@ -381,7 +434,7 @@ fn make_views(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
-    outputs: &[ID3D12Resource; 5],
+    outputs: &TargetSet,
 ) -> windows::core::Result<ID3D12DescriptorHeap> {
     static LOGGED: AtomicBool = AtomicBool::new(false);
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -389,6 +442,11 @@ fn make_views(
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+    };
+    let uav = |format: DXGI_FORMAT| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
     };
     let (heap, step) = next_descriptor_heap(device)?;
     // SAFETY: writes views into a retired slot of our private shader-visible ring heap.
@@ -402,19 +460,11 @@ fn make_views(
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
         let color_format = color.map_or(FORMAT, |c| concrete_float_format(c.GetDesc().Format));
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
-        for (i, output) in outputs.iter().enumerate() {
-            let fmt = match i {
-                3 => HIT_FORMAT,
-                4 => REACTIVE_FORMAT,
-                _ => FORMAT,
-            };
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: fmt,
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
-            };
-            device.CreateUnorderedAccessView(output, None, Some(&desc), at(6 + i));
+        for (i, output) in outputs.core.iter().enumerate() {
+            device.CreateUnorderedAccessView(output, None, Some(&uav(FORMAT)), at(6 + i));
         }
+        device.CreateUnorderedAccessView(outputs.hit.as_ref(), None, Some(&uav(HIT_FORMAT)), at(9));
+        device.CreateUnorderedAccessView(outputs.reactive.as_ref(), None, Some(&uav(REACTIVE_FORMAT)), at(10));
         if !LOGGED.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 hit = hit.is_some(),
@@ -431,18 +481,24 @@ fn make_views(
 fn constants(
     render: [u32; 2],
     view: Option<super::View>,
-    hit: Option<HitKind>,
+    hit: Option<(HitKind, [u32; 2])>,
     reactive: bool,
     pre_exposure: f32,
-) -> [u32; 17] {
+) -> [u32; 23] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let hit_mode = match hit {
-        None => 0u32,
-        Some(HitKind::FullResSigned) => 1u32,
-        Some(HitKind::HalfResSignedMiss) => 2u32,
+    let (hit_mode, hit_size) = match hit {
+        None => (0u32, [0u32; 2]),
+        Some((HitKind::FullResSigned, size)) => (1u32, size),
+        Some((HitKind::HalfResSignedMiss, size)) => (2u32, size),
     };
     let flags = hit_mode | (u32::from(reactive) << 2);
     let exposure = if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 };
+    let inv_width = if render[0] > 0 { 1.0f32 / render[0] as f32 } else { 0.0 };
+    let inv_height = if render[1] > 0 { 1.0f32 / render[1] as f32 } else { 0.0 };
+    let hit_scale_x = hit_size[0] as f32 * inv_width;
+    let hit_scale_y = hit_size[1] as f32 * inv_height;
+    let hit_max_x = hit_size[0].saturating_sub(1);
+    let hit_max_y = hit_size[1].saturating_sub(1);
     let mut words = [
         render[0],
         render[1],
@@ -461,21 +517,42 @@ fn constants(
         0,
         flags,
         exposure.to_bits(),
+        inv_width.to_bits(),
+        inv_height.to_bits(),
+        hit_scale_x.to_bits(),
+        hit_scale_y.to_bits(),
+        hit_max_x,
+        hit_max_y,
     ];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
             words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
         }
-        (words[7], words[11]) = (v.scale[0].to_bits(), v.scale[1].to_bits());
+        (words[7], words[11]) = ((1.0f32 / v.scale[0]).to_bits(), (1.0f32 / v.scale[1]).to_bits());
     }
     words
 }
 
-fn barriers_for(outputs: &[ID3D12Resource; 5]) -> ([Texture; 5], [Texture; 5]) {
-    let pairs: [[Texture; 2]; 5] = std::array::from_fn(|i| srv_to_uav_around(&outputs[i]));
-    let to_uav = std::array::from_fn(|i| pairs[i][0]);
-    let to_srv = std::array::from_fn(|i| pairs[i][1]);
-    (to_uav, to_srv)
+fn barriers_for(outputs: &TargetSet) -> ([Texture; 5], [Texture; 5], usize) {
+    let p0 = srv_to_uav_around(&outputs.core[0]);
+    let p1 = srv_to_uav_around(&outputs.core[1]);
+    let p2 = srv_to_uav_around(&outputs.core[2]);
+    let mut to_uav = [p0[0], p1[0], p2[0], p0[0], p0[0]];
+    let mut to_srv = [p0[1], p1[1], p2[1], p0[1], p0[1]];
+    let mut len = 3usize;
+    if let Some(hit) = &outputs.hit {
+        let p = srv_to_uav_around(hit);
+        to_uav[len] = p[0];
+        to_srv[len] = p[1];
+        len += 1;
+    }
+    if let Some(reactive) = &outputs.reactive {
+        let p = srv_to_uav_around(reactive);
+        to_uav[len] = p[0];
+        to_srv[len] = p[1];
+        len += 1;
+    }
+    (to_uav, to_srv, len)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -493,32 +570,45 @@ pub(super) fn record(
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render)?;
-    let (hit_res, hit_kind) = match hit {
-        Some((r, k)) => (Some(r), Some(k)),
+    let (hit_res, hit_arg) = match hit {
+        Some((r, k)) => {
+            // SAFETY: live D3D12 resource.
+            let desc = unsafe { r.GetDesc() };
+            (Some(r), Some((k, [desc.Width as u32, desc.Height])))
+        }
         None => (None, None),
     };
+    let outputs = targets(&host.device, render, hit_res.is_some(), color.is_some())?;
     let heap = make_views(&host.device, inputs, hit_res, color, &outputs)
         .map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let words = constants(render, view, hit_kind, color.is_some(), pre_exposure);
-    for tex in &outputs {
+    let words = constants(render, view, hit_arg, color.is_some(), pre_exposure);
+    for tex in &outputs.core {
+        list.keep(tex);
+    }
+    if let Some(tex) = &outputs.hit {
+        list.keep(tex);
+    }
+    if let Some(tex) = &outputs.reactive {
         list.keep(tex);
     }
     list.keep(&heap);
 
-    let (to_uav, to_srv) = barriers_for(&outputs);
-    record_textures(&list.list, &to_uav);
+    let (to_uav, to_srv, barrier_len) = barriers_for(&outputs);
+    record_textures(&list.list, &to_uav[..barrier_len]);
     // SAFETY: open command list, private shader-visible heap & compiled root signature/PSO.
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.list.SetComputeRootSignature(&made.root);
         list.list.SetPipelineState(&made.pso);
-        list.list.SetComputeRoot32BitConstants(0, 17, words.as_ptr().cast(), 0);
+        list.list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         list.list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
-    record_textures(&list.list, &to_srv);
-    Ok(outputs)
+    record_textures(&list.list, &to_srv[..barrier_len]);
+    let [albedo, specular, normals] = outputs.core;
+    let hit_out = outputs.hit.unwrap_or_else(|| albedo.clone());
+    let reactive_out = outputs.reactive.unwrap_or_else(|| albedo.clone());
+    Ok([albedo, specular, normals, hit_out, reactive_out])
 }
 
 #[cfg(test)]
@@ -526,12 +616,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn convert_hlsl_compiles_for_default_kinds() {
+    fn convert_hlsl_compiles_for_default_and_separate_roughness_kinds() {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
-        let source = format!("{}{SOURCE}", Kinds::of(&map).defines());
+        let kinds = Kinds::of(&map);
+        assert!(kinds.same_normal_rough);
+        let source = format!("{}{SOURCE}", kinds.defines());
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-            .expect("RR convert HLSL must compile under FXC cs_5_1");
+            .expect("RR convert HLSL must compile under FXC cs_5_1 with SAME_NORMAL_ROUGH=1");
         assert!(!code.is_empty());
+
+        let separate = Kinds { same_normal_rough: false, ..kinds };
+        let source_sep = format!("{}{SOURCE}", separate.defines());
+        let code_sep = crate::host::compile(&source_sep, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("RR convert HLSL must compile under FXC cs_5_1 with SAME_NORMAL_ROUGH=0");
+        assert!(!code_sep.is_empty());
+        assert!(!SOURCE.contains("GetDimensions("));
+        assert!(SOURCE.contains("#if SAME_NORMAL_ROUGH"));
     }
 
     #[test]
@@ -568,14 +668,48 @@ mod tests {
     }
 
     #[test]
-    fn constants_encode_hit_modes_and_reactive_flag_cleanly() {
-        assert_eq!(constants([1488, 832], None, None, false, 1.0)[15], 0);
-        assert_eq!(constants([1488, 832], None, Some(HitKind::FullResSigned), false, 1.0)[15], 1);
-        assert_eq!(constants([1488, 832], None, Some(HitKind::HalfResSignedMiss), false, 1.0)[15], 2);
-        assert_eq!(constants([1488, 832], None, Some(HitKind::FullResSigned), true, 2.5)[15], 5);
-        assert_eq!(constants([1488, 832], None, Some(HitKind::FullResSigned), true, 2.5)[16], 2.5f32.to_bits());
-        assert_eq!(constants([1488, 832], None, Some(HitKind::HalfResSignedMiss), true, 0.0)[16], 1.0f32.to_bits());
-        assert_eq!(constants([1488, 832], None, Some(HitKind::HalfResSignedMiss), true, f32::NAN)[16], 1.0f32.to_bits());
+    fn constants_encode_hit_modes_reciprocals_and_reactive_flag_cleanly() {
+        let none = constants([1488, 832], None, None, false, 1.0);
+        assert_eq!(none[15], 0);
+        assert_eq!(none[17], (1.0f32 / 1488.0).to_bits());
+        assert_eq!(none[18], (1.0f32 / 832.0).to_bits());
+
+        let full = constants([1488, 832], None, Some((HitKind::FullResSigned, [1488, 832])), false, 1.0);
+        assert_eq!(full[15], 1);
+        assert_eq!(full[21], 1487);
+        assert_eq!(full[22], 831);
+
+        let half = constants([1488, 832], None, Some((HitKind::HalfResSignedMiss, [744, 416])), false, 1.0);
+        assert_eq!(half[15], 2);
+        assert_eq!(half[19], (744.0f32 / 1488.0).to_bits());
+        assert_eq!(half[20], (416.0f32 / 832.0).to_bits());
+        assert_eq!(half[21], 743);
+        assert_eq!(half[22], 415);
+
+        let view = super::super::View {
+            world_to_view: [[0.0; 4]; 4],
+            view_to_world: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            position: [0.0; 3],
+            scale: [2.0, 4.0],
+        };
+        let with_cam = constants([1488, 832], Some(view), Some((HitKind::FullResSigned, [1488, 832])), true, 2.5);
+        assert_eq!(with_cam[7], 0.5f32.to_bits());
+        assert_eq!(with_cam[11], 0.25f32.to_bits());
+        assert_eq!(with_cam[15], 5);
+        assert_eq!(with_cam[16], 2.5f32.to_bits());
+        assert_eq!(
+            constants([1488, 832], None, Some((HitKind::HalfResSignedMiss, [744, 416])), true, 0.0)[16],
+            1.0f32.to_bits()
+        );
+        assert_eq!(
+            constants([1488, 832], None, Some((HitKind::HalfResSignedMiss, [744, 416])), true, f32::NAN)[16],
+            1.0f32.to_bits()
+        );
         assert_eq!(concrete_float_format(DXGI_FORMAT_R16G16B16A16_TYPELESS), DXGI_FORMAT_R16G16B16A16_FLOAT);
         assert_eq!(concrete_float_format(DXGI_FORMAT_R16G16_TYPELESS), DXGI_FORMAT_R16G16_FLOAT);
         assert!(SOURCE.contains("emissive_ratio"));

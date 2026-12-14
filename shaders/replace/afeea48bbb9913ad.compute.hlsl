@@ -29,9 +29,9 @@
 // - title memory by address (t254, u253), which only those read, is not bound, and the walks'
 //   group-shared stack is gone.
 // The rest is the translation as it came: every name is a number of the decompile.
-// DXR nearest-hit (skuza-oss/vodka PR #574): resolve the nearest accepted
-// back-face-culled hit because downstream shading consumes the committed hit
-// distance or material (keeps rq1 binary contact ray unchanged).
+// DXR primary/secondary hit policy: primary scene_p (rq2) uses first-hit early-out
+// because CommittedRayT() is unused, while secondary scene_q (rq3) keeps nearest-hit
+// (skuza-oss/vodka PR #574) for committed hit distance (rq1 contact ray unchanged).
 
 #include "view_heap_layout.hlsli"
 
@@ -673,9 +673,12 @@ void comp_main()
                             if ((_3962c < _4058) && !isnan(_3962) && !isnan(_4058) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                             {
                                 uint rq2_count = 0u;
-                                RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
+                                uint rq2_rec_slot = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
+                                uint rq2_mat_slot = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                uint rq2_uv_slot = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
                                 RayDesc rq2_ray = { rq2_origin, _3962c, rq2_direction, _4058 };
-                                rq2.TraceRayInline(scene_p, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq2_ray);
+                                rq2.TraceRayInline(scene_p, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq2_ray);
                                 while (rq2.Proceed())
                                 {
                                     // The walk's stop: it counts its passes (v35) and ends the lane with nothing committed when
@@ -706,12 +709,12 @@ void comp_main()
                                     uint _6685 = rq2.CandidateGeometryIndex();
                                     uint _6686 = _6685 + (16383u & asuint(asfloat(_6582)));
                                     uint _6687 = _6686 * 116u;
-                                    uint _6695 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
+                                    uint _6695 = rq2_rec_slot;
                                     bool _6704 = 0u == (32u & asuint(asfloat(heap_srv_raw(_6695).Load<uint>(shifted(_6695, (min((_6687 + 4u), 2147483584u) >> 2u) * 4 + 0)))));
                                     uint _6724;
                                     if (_6704)
                                     {
-                                        uint _6710 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
+                                        uint _6710 = rq2_rec_slot;
                                         _6724 = (_6524 && (_6525 && (_6527 && (3u == (7u & asuint(asfloat(heap_srv_raw(_6710).Load<uint>(shifted(_6710, (min(_6687, 2147483584u) >> 2u) * 4 + 0))))))))) ? 4294967295u : 0u;
                                     }
                                     else
@@ -731,17 +734,17 @@ void comp_main()
                                         uint _6770 = rq2.CandidateInstanceID();
                                         float _6777 = mad(_671, _6521, _4041);
                                         uint _6778 = ((_6770 >> 10u) & 8191u) * 68u;
-                                        uint _6786 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                        uint _6786 = rq2_mat_slot;
                                         float _6803 = mad(_674, _6521, _4039);
                                         uint _6804 = ((asuint(asfloat(heap_srv_raw(_6786).Load<uint>(shifted(_6786, (min((_6778 + 60u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) + (1023u & _6770)) << 5u;
-                                        uint _6810 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                        uint _6810 = rq2_uv_slot;
                                         // (the alpha texture: a bindless descriptor the console loads by scalar; lanes here may
                                         // sit in different candidates)
                                         Texture2D<float4> rq2_alpha = ResourceDescriptorHeap[NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_6786).Load<uint>(shifted(_6786, (min((_6778 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))];
                                         float4 _6873 = rq2_alpha.SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min(_6804, 2147483584u) >> 2u) * 4 + 0))), _6735, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 4u), 2147483584u) >> 2u) * 4 + 0))), _6777, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 8u), 2147483584u) >> 2u) * 4 + 0))), _6803, asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 16u), 2147483584u) >> 2u) * 4 + 0))), _6735, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 20u), 2147483584u) >> 2u) * 4 + 0))), _6777, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 24u), 2147483584u) >> 2u) * 4 + 0))), _6803, asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
                                         uint _6876 = asuint(_6873.x);
                                         uint _6929 = asuint(_6873.y);
-                                        uint _6982 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
+                                        uint _6982 = rq2_rec_slot;
                                         uint _6990 = ((uint(asuint16(float16_t(asfloat(_6876)))) | (uint(asuint16(float16_t(asfloat(_6929)))) << 16u)) >> 16u) & 65535u;
                                         _6998 = (_6524 && (_6525 && (_6527 && (spvUnpackHalf2x16(_6990).x >= asfloat(heap_srv_raw(_6982).Load<uint>(shifted(_6982, (min(((_6724 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))))) ? 4294967295u : 0u;
                                     }
@@ -749,6 +752,7 @@ void comp_main()
                                     if (_7002)
                                     {
                                         rq2.CommitNonOpaqueTriangleHit();
+                                        rq2.Abort();
                                     }
                                 }
                                 if (rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -892,6 +896,9 @@ void comp_main()
                                     if ((_4045c < _7492) && !isnan(_4045) && !isnan(_7492) && !any(isnan(rq3_origin)) && !any(isnan(rq3_direction)))
                                     {
                                         uint rq3_count = 0u;
+                                        uint rq3_rec_slot = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
+                                        uint rq3_mat_slot = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                        uint rq3_uv_slot = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
                                         RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq3;
                                         RayDesc rq3_ray = { rq3_origin, _4045c, rq3_direction, _7492 };
                                         rq3.TraceRayInline(scene_q, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq3_ray);
@@ -924,12 +931,12 @@ void comp_main()
                                             uint _10159 = rq3.CandidateGeometryIndex();
                                             uint _10160 = _10159 + (16383u & asuint(asfloat(_10057)));
                                             uint _10161 = _10160 * 116u;
-                                            uint _10168 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
+                                            uint _10168 = rq3_rec_slot;
                                             bool _10177 = 0u == (32u & asuint(asfloat(heap_srv_raw(_10168).Load<uint>(shifted(_10168, (min((_10161 + 4u), 2147483584u) >> 2u) * 4 + 0)))));
                                             uint _10197;
                                             if (_10177)
                                             {
-                                                uint _10183 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
+                                                uint _10183 = rq3_rec_slot;
                                                 _10197 = (_10000 && (_10001 && (_10003 && (3u == (7u & asuint(asfloat(heap_srv_raw(_10183).Load<uint>(shifted(_10183, (min(_10161, 2147483584u) >> 2u) * 4 + 0))))))))) ? 4294967295u : 0u;
                                             }
                                             else
@@ -949,17 +956,17 @@ void comp_main()
                                                 uint _10242 = rq3.CandidateInstanceID();
                                                 float _10247 = mad(_671, _9997, _4041);
                                                 uint _10248 = ((_10242 >> 10u) & 8191u) * 68u;
-                                                uint _10256 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                                uint _10256 = rq3_mat_slot;
                                                 float _10273 = mad(_674, _9997, _4039);
                                                 uint _10274 = ((asuint(asfloat(heap_srv_raw(_10256).Load<uint>(shifted(_10256, (min((_10248 + 60u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) + (1023u & _10242)) << 5u;
-                                                uint _10280 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                                uint _10280 = rq3_uv_slot;
                                                 // (the alpha texture: a bindless descriptor the console loads by scalar; lanes here may
                                                 // sit in different candidates)
                                                 Texture2D<float4> rq3_alpha = ResourceDescriptorHeap[NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_10256).Load<uint>(shifted(_10256, (min((_10248 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))];
                                                 float4 _10342 = rq3_alpha.SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min(_10274, 2147483584u) >> 2u) * 4 + 0))), _10207, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 4u), 2147483584u) >> 2u) * 4 + 0))), _10247, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 8u), 2147483584u) >> 2u) * 4 + 0))), _10273, asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 16u), 2147483584u) >> 2u) * 4 + 0))), _10207, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 20u), 2147483584u) >> 2u) * 4 + 0))), _10247, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 24u), 2147483584u) >> 2u) * 4 + 0))), _10273, asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
                                                 uint _10345 = asuint(_10342.x);
                                                 uint _10389 = asuint(_10342.y);
-                                                uint _10441 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
+                                                uint _10441 = rq3_rec_slot;
                                                 uint _10449 = ((uint(asuint16(float16_t(asfloat(_10345)))) | (uint(asuint16(float16_t(asfloat(_10389)))) << 16u)) >> 16u) & 65535u;
                                                 _10457 = (_10000 && (_10001 && (_10003 && (spvUnpackHalf2x16(_10449).x >= asfloat(heap_srv_raw(_10441).Load<uint>(shifted(_10441, (min(((_10197 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))))) ? 4294967295u : 0u;
                                             }

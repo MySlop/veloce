@@ -399,7 +399,13 @@ pub(crate) fn second() {
     crate::mips::packer();
     let start = *START.get_or_init(Instant::now);
     let now = (start.elapsed().as_millis() as u64).max(1);
-    let over = crate::cardmem::figures().is_some_and(|f| f.used > f.budget);
+    let figures = crate::cardmem::figures();
+    let over = figures.is_some_and(|f| f.used > f.budget);
+    // Reclaim empty D3D12MA hysteresis blocks immediately under VRAM/streaming
+    // pressure, or after 15 s idle when comfortable (respects MinBlockCount).
+    let under_pressure =
+        crate::cardmem::pressure_level() > 0 || figures.is_some_and(|f| f.used >= f.target());
+    crate::texheap::trim_empty(if under_pressure { 0 } else { 15_000 });
     if over && !OVER.swap(over, Ordering::Relaxed) {
         PASS_UNSAID.store(true, Ordering::Relaxed);
     } else {

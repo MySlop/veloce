@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <malloc.h> // for _aligned_malloc, _aligned_free
 #ifndef _WIN32
+    #include <chrono>
     #include <shared_mutex>
 #endif
 
@@ -1147,6 +1148,36 @@ public:
 private:
     D3D12MA_RW_MUTEX* m_pMutex;
 };
+
+// Helper RAII class to temporarily release a held write lock on a RW mutex and
+// unconditionally re-acquire it on scope exit (used to run CreateHeap1 / heap
+// destruction outside BlockVector::m_Mutex).
+struct MutexUnlockWrite
+{
+    D3D12MA_CLASS_NO_COPY(MutexUnlockWrite);
+public:
+    MutexUnlockWrite(D3D12MA_RW_MUTEX& mutex, bool useMutex)
+        : m_pMutex(useMutex ? &mutex : NULL)
+    {
+        if (m_pMutex) m_pMutex->UnlockWrite();
+    }
+    ~MutexUnlockWrite() { if (m_pMutex) m_pMutex->LockWrite(); }
+
+private:
+    D3D12MA_RW_MUTEX* m_pMutex;
+};
+
+static UINT64 GetMonotonicTimeMs()
+{
+#ifdef _WIN32
+    return ::GetTickCount64();
+#else
+    return static_cast<UINT64>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+#endif
+}
 
 #if D3D12MA_DEBUG_GLOBAL_MUTEX
     static D3D12MA_MUTEX g_DebugGlobalMutex;
@@ -4875,8 +4906,12 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // larp: m_ListsCount, not 0 as released: VulkanMemoryAllocator's fix 59734bb (its issue #343) for
+    // the same function. FindFreeBlock leaves the index alone when no list of a larger size class holds
+    // a block, and from 0 the full search at the end then walked every free block of the heap, each of
+    // them too small for the request. Results are the same; a heap with no room says so at once.
+    UINT32 nextListIndex = m_ListsCount;
+    UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 
@@ -5840,6 +5875,10 @@ public:
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
+    void SortByFreeSizeLocked();
+    void TrimEmptyBlocks(UINT64 minAgeMs);
+    void GetMovableStatistics(UINT64& outUsed, UINT64& outTotal);
+
 private:
     AllocatorPimpl* const m_hAllocator;
     const D3D12_HEAP_PROPERTIES m_HeapProps;
@@ -5858,6 +5897,7 @@ private:
     hysteresis to avoid pessimistic case of alternating creation and destruction
     of a ID3D12Heap. */
     bool m_HasEmptyBlock;
+    UINT64 m_EmptyBlockTimeMs = 0;
     D3D12MA_RW_MUTEX m_Mutex;
     // Incrementally sorted by sumFreeSize, ascending.
     Vector<NormalBlock*> m_Blocks;
@@ -5900,6 +5940,11 @@ private:
         UINT64 alignment,
         void* pPrivateData,
         Allocation** pAllocation);
+
+    HRESULT CreateBlockUnlocked(
+        UINT64 blockSize,
+        UINT blockId,
+        NormalBlock** ppBlock);
 
     HRESULT CreateBlock(
         UINT64 blockSize,
@@ -6284,6 +6329,10 @@ public:
 
     void BuildStatsString(WCHAR** ppStatsString, BOOL detailedMap);
     void FreeStatsString(WCHAR* pStatsString);
+
+    static void LarpSortPool(Pool* pool);
+    static void LarpTrimEmptyBlocks(Pool* pool, UINT64 minAgeMs);
+    static void LarpGetMovableStatistics(Pool* pool, UINT64* outUsed, UINT64* outTotal);
 
 private:
     using PoolList = IntrusiveLinkedList<PoolListItemTraits>;
@@ -8632,6 +8681,7 @@ BlockVector::BlockVector(
     m_ResidencyPriority(residencyPriority),
     m_Pool(pool),
     m_HasEmptyBlock(false),
+    m_EmptyBlockTimeMs(0),
     m_Blocks(hAllocator->GetAllocs()),
     m_NextBlockId(0) {}
 
@@ -8737,19 +8787,26 @@ void BlockVector::Free(Allocation* hAllocation)
             else
             {
                 m_HasEmptyBlock = true;
+                m_EmptyBlockTimeMs = GetMonotonicTimeMs();
             }
         }
-        // pBlock didn't become empty, but we have another empty block - find and free that one.
-        // (This is optional, heuristics.)
-        else if (m_HasEmptyBlock && blockCount > m_MinBlockCount)
+        // pBlock didn't become empty, but we have another empty block: keep the 1 spare
+        // block under 1-block hysteresis while under budget so brief drain/refill cycles
+        // never churn CreateHeap1; drop it immediately when over budget, otherwise let
+        // TrimEmptyBlocks() age it out.
+        else if (m_HasEmptyBlock && budgetExceeded && blockCount > m_MinBlockCount)
         {
-            NormalBlock* pLastBlock = m_Blocks.back();
-            if (pLastBlock->m_pMetadata->IsEmpty())
+            for (size_t i = m_Blocks.size(); i--; )
             {
-                pBlockToDelete = pLastBlock;
-                m_Blocks.pop_back();
-                m_HasEmptyBlock = false;
+                if (m_Blocks[i]->m_pMetadata->IsEmpty())
+                {
+                    pBlockToDelete = m_Blocks[i];
+                    m_Blocks.remove(i);
+                    break;
+                }
             }
+            m_HasEmptyBlock = false;
+            m_EmptyBlockTimeMs = 0;
         }
 
         IncrementallySortBlocks();
@@ -8917,6 +8974,61 @@ void BlockVector::SortByFreeSize()
         });
 }
 
+void BlockVector::SortByFreeSizeLocked()
+{
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    SortByFreeSize();
+}
+
+void BlockVector::TrimEmptyBlocks(UINT64 minAgeMs)
+{
+    NormalBlock* pBlockToDelete = NULL;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (m_HasEmptyBlock && m_Blocks.size() > m_MinBlockCount)
+        {
+            const UINT64 nowMs = GetMonotonicTimeMs();
+            if (minAgeMs == 0 || (nowMs >= m_EmptyBlockTimeMs && (nowMs - m_EmptyBlockTimeMs) >= minAgeMs))
+            {
+                for (size_t i = m_Blocks.size(); i--; )
+                {
+                    if (m_Blocks[i]->m_pMetadata->IsEmpty())
+                    {
+                        pBlockToDelete = m_Blocks[i];
+                        m_Blocks.remove(i);
+                        break;
+                    }
+                }
+                m_HasEmptyBlock = false;
+                m_EmptyBlockTimeMs = 0;
+            }
+        }
+    }
+    if (pBlockToDelete != NULL)
+    {
+        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+    }
+}
+
+void BlockVector::GetMovableStatistics(UINT64& outUsed, UINT64& outTotal)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    bool skippedEmpty = false;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        const NormalBlock* const pBlock = m_Blocks[i];
+        D3D12MA_ASSERT(pBlock);
+        const UINT64 blockSize = pBlock->m_pMetadata->GetSize();
+        if (!skippedEmpty && m_HasEmptyBlock && pBlock->m_pMetadata->IsEmpty())
+        {
+            skippedEmpty = true;
+            continue;
+        }
+        outTotal += blockSize;
+        outUsed += blockSize - pBlock->m_pMetadata->GetSumFreeSize();
+    }
+}
+
 HRESULT BlockVector::AllocatePage(
     UINT64 size,
     UINT64 alignment,
@@ -8965,10 +9077,10 @@ HRESULT BlockVector::AllocatePage(
         }
     }
 
-    // 2. Try to create new block.
+    // 2. Try to create new block (CreateHeap1 runs outside m_Mutex).
     if (canCreateNewBlock)
     {
-        // Calculate optimal size for new block.
+        // Calculate optimal size for new block while m_Mutex is held.
         UINT64 newBlockSize = m_PreferredBlockSize;
         UINT newBlockSizeShift = 0;
 
@@ -8991,53 +9103,109 @@ HRESULT BlockVector::AllocatePage(
             }
         }
 
-        size_t newBlockIndex = SIZE_MAX;
+        const bool useMutex = m_hAllocator->UseMutex();
+        NormalBlock* pNewBlock = NULL;
         HRESULT hr = E_OUTOFMEMORY;
-        if (newBlockSize <= freeMemory || canExceedFreeMemory)
+
+        for (;;)
         {
-            hr = CreateBlock(newBlockSize, &newBlockIndex);
-        }
-        // Allocation of this size failed? Try 1/2, 1/4, 1/8 of m_PreferredBlockSize.
-        if (!m_ExplicitBlockSize)
-        {
-            while (FAILED(hr) && newBlockSizeShift < NEW_BLOCK_SIZE_SHIFT_MAX)
+            if (newBlockSize <= freeMemory || canExceedFreeMemory)
             {
-                const UINT64 smallerNewBlockSize = newBlockSize / 2;
-                if (smallerNewBlockSize < size)
+                const UINT blockId = m_NextBlockId++;
+                {
+                    MutexUnlockWrite unlock(m_Mutex, useMutex);
+                    hr = CreateBlockUnlocked(newBlockSize, blockId, &pNewBlock);
+                }
+                if (SUCCEEDED(hr))
                 {
                     break;
                 }
-
-                newBlockSize = smallerNewBlockSize;
-                ++newBlockSizeShift;
-                if (newBlockSize <= freeMemory || canExceedFreeMemory)
-                {
-                    hr = CreateBlock(newBlockSize, &newBlockIndex);
-                }
+            }
+            // Allocation of this size failed? Try 1/2, 1/4, 1/8 of m_PreferredBlockSize.
+            if (m_ExplicitBlockSize || newBlockSizeShift >= NEW_BLOCK_SIZE_SHIFT_MAX)
+            {
+                break;
+            }
+            const UINT64 smallerNewBlockSize = newBlockSize / 2;
+            if (smallerNewBlockSize < size)
+            {
+                break;
+            }
+            newBlockSize = smallerNewBlockSize;
+            ++newBlockSizeShift;
+            if (m_Blocks.size() >= m_MaxBlockCount)
+            {
+                break;
             }
         }
 
-        if (SUCCEEDED(hr))
+        if (SUCCEEDED(hr) && pNewBlock != NULL)
         {
-            NormalBlock* const pBlock = m_Blocks[newBlockIndex];
-            D3D12MA_ASSERT(pBlock->m_pMetadata->GetSize() >= size);
-
-            hr = AllocateFromBlock(
-                pBlock,
-                size,
-                alignment,
-                allocDesc.Flags,
-                allocDesc.pPrivateData,
-                allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK,
-                pAllocation);
-            if (SUCCEEDED(hr))
+            D3D12MA_ASSERT(pNewBlock->m_pMetadata->GetSize() >= size);
+            NormalBlock* pBlockToDelete = NULL;
+            if (m_Blocks.size() >= m_MaxBlockCount)
             {
-                return hr;
+                // Another thread filled m_MaxBlockCount while we ran CreateHeap1 unlocked.
+                // Defer destroying pNewBlock until after unlocking m_Mutex and retry
+                // existing blocks (one of which may be the newly inserted block).
+                pBlockToDelete = pNewBlock;
+                hr = E_OUTOFMEMORY;
+                for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
+                {
+                    NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
+                    D3D12MA_ASSERT(pCurrBlock);
+                    hr = AllocateFromBlock(
+                        pCurrBlock,
+                        size,
+                        alignment,
+                        allocDesc.Flags,
+                        allocDesc.pPrivateData,
+                        allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK,
+                        pAllocation);
+                    if (SUCCEEDED(hr))
+                    {
+                        break;
+                    }
+                }
             }
             else
             {
-                // Allocation from new block failed, possibly due to D3D12MA_DEBUG_MARGIN or alignment.
-                return E_OUTOFMEMORY;
+                // Preserve m_HasEmptyBlock / m_EmptyBlockTimeMs: pNewBlock was not yet in
+                // m_Blocks, so allocating into it does not consume an existing empty block
+                // that another thread may have emptied while m_Mutex was unlocked.
+                const bool hadEmptyBlock = m_HasEmptyBlock;
+                const UINT64 emptyBlockTimeMs = m_EmptyBlockTimeMs;
+                hr = AllocateFromBlock(
+                    pNewBlock,
+                    size,
+                    alignment,
+                    allocDesc.Flags,
+                    allocDesc.pPrivateData,
+                    allocDesc.Flags & ALLOCATION_FLAG_STRATEGY_MASK,
+                    pAllocation);
+                m_HasEmptyBlock = hadEmptyBlock;
+                m_EmptyBlockTimeMs = emptyBlockTimeMs;
+                if (SUCCEEDED(hr))
+                {
+                    m_Blocks.push_back(pNewBlock);
+                }
+                else
+                {
+                    // Allocation from new block failed (e.g. D3D12MA_DEBUG_MARGIN or alignment).
+                    pBlockToDelete = pNewBlock;
+                    hr = E_OUTOFMEMORY;
+                }
+            }
+
+            if (pBlockToDelete != NULL)
+            {
+                MutexUnlockWrite unlock(m_Mutex, useMutex);
+                D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
+            }
+
+            if (SUCCEEDED(hr))
+            {
+                return hr;
             }
         }
     }
@@ -9079,7 +9247,10 @@ HRESULT BlockVector::CommitAllocationRequest(
 {
     // We no longer have an empty Allocation.
     if (pBlock->m_pMetadata->IsEmpty())
+    {
         m_HasEmptyBlock = false;
+        m_EmptyBlockTimeMs = 0;
+    }
 
     *pAllocation = m_hAllocator->GetAllocationObjectAllocator().Allocate(m_hAllocator, size, alignment);
     pBlock->m_pMetadata->Alloc(allocRequest, size, *pAllocation);
@@ -9093,17 +9264,19 @@ HRESULT BlockVector::CommitAllocationRequest(
     return S_OK;
 }
 
-HRESULT BlockVector::CreateBlock(
+HRESULT BlockVector::CreateBlockUnlocked(
     UINT64 blockSize,
-    size_t* pNewBlockIndex)
+    UINT blockId,
+    NormalBlock** ppBlock)
 {
+    *ppBlock = NULL;
     NormalBlock* const pBlock = D3D12MA_NEW(m_hAllocator->GetAllocs(), NormalBlock)(
         m_hAllocator,
         this,
         m_HeapProps,
         m_HeapFlags,
         blockSize,
-        m_NextBlockId++);
+        blockId);
     HRESULT hr = pBlock->Init(m_Algorithm, m_ProtectedSession, m_DenyMsaaTextures);
     if (FAILED(hr))
     {
@@ -9112,6 +9285,20 @@ HRESULT BlockVector::CreateBlock(
     }
 
     m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
+    *ppBlock = pBlock;
+    return hr;
+}
+
+HRESULT BlockVector::CreateBlock(
+    UINT64 blockSize,
+    size_t* pNewBlockIndex)
+{
+    NormalBlock* pBlock = NULL;
+    HRESULT hr = CreateBlockUnlocked(blockSize, m_NextBlockId++, &pBlock);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
 
     m_Blocks.push_back(pBlock);
     if (pNewBlockIndex != NULL)
@@ -9139,6 +9326,7 @@ DefragmentationContextPimpl::DefragmentationContextPimpl(
         m_BlockVectorCount = 1;
         m_PoolBlockVector = poolVector;
         m_pBlockVectors = &m_PoolBlockVector;
+        MutexLockWrite lock(m_PoolBlockVector->GetMutex(), hAllocator->UseMutex());
         m_PoolBlockVector->SetIncrementalSort(false);
         m_PoolBlockVector->SortByFreeSize();
     }
@@ -9152,6 +9340,7 @@ DefragmentationContextPimpl::DefragmentationContextPimpl(
             BlockVector* vector = m_pBlockVectors[i];
             if (vector != NULL)
             {
+                MutexLockWrite lock(vector->GetMutex(), hAllocator->UseMutex());
                 vector->SetIncrementalSort(false);
                 vector->SortByFreeSize();
             }
@@ -9173,14 +9362,20 @@ DefragmentationContextPimpl::DefragmentationContextPimpl(
 DefragmentationContextPimpl::~DefragmentationContextPimpl()
 {
     if (m_PoolBlockVector != NULL)
+    {
+        MutexLockWrite lock(m_PoolBlockVector->GetMutex(), m_PoolBlockVector->m_hAllocator->UseMutex());
         m_PoolBlockVector->SetIncrementalSort(true);
+    }
     else
     {
         for (UINT32 i = 0; i < m_BlockVectorCount; ++i)
         {
             BlockVector* vector = m_pBlockVectors[i];
             if (vector != NULL)
+            {
+                MutexLockWrite lock(vector->GetMutex(), vector->m_hAllocator->UseMutex());
                 vector->SetIncrementalSort(true);
+            }
         }
     }
 
@@ -10711,7 +10906,67 @@ VirtualBlock::~VirtualBlock()
 }
 #endif // _D3D12MA_VIRTUAL_BLOCK_FUNCTIONS
 #endif // _D3D12MA_PUBLIC_INTERFACE
+
+void AllocatorPimpl::LarpSortPool(Pool* pool)
+{
+    if (pool && pool->m_Pimpl && pool->m_Pimpl->GetBlockVector())
+        pool->m_Pimpl->GetBlockVector()->SortByFreeSizeLocked();
+}
+
+void AllocatorPimpl::LarpTrimEmptyBlocks(Pool* pool, UINT64 minAgeMs)
+{
+    if (pool && pool->m_Pimpl && pool->m_Pimpl->GetBlockVector())
+        pool->m_Pimpl->GetBlockVector()->TrimEmptyBlocks(minAgeMs);
+}
+
+void AllocatorPimpl::LarpGetMovableStatistics(Pool* pool, UINT64* outUsed, UINT64* outTotal)
+{
+    if (pool && pool->m_Pimpl && pool->m_Pimpl->GetBlockVector())
+        pool->m_Pimpl->GetBlockVector()->GetMovableStatistics(*outUsed, *outTotal);
+}
+
+static bool LarpIsDepthOrPlanarFormat(DXGI_FORMAT format)
+{
+    switch (format)
+    {
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_D16_UNORM:
+        return true;
+    default:
+        return false;
+    }
+}
 } // namespace D3D12MA
+
+extern "C" void larp_d3d12ma_internal_sort_pool(D3D12MA::Pool* pool) noexcept
+{
+    D3D12MA::AllocatorPimpl::LarpSortPool(pool);
+}
+
+extern "C" void larp_d3d12ma_internal_trim_empty(D3D12MA::Pool* pool, UINT64 min_age_ms) noexcept
+{
+    D3D12MA::AllocatorPimpl::LarpTrimEmptyBlocks(pool, min_age_ms);
+}
+
+extern "C" void larp_d3d12ma_internal_movable_stats(D3D12MA::Pool* pool, UINT64* used, UINT64* total) noexcept
+{
+    D3D12MA::AllocatorPimpl::LarpGetMovableStatistics(pool, used, total);
+}
+
+extern "C" int larp_d3d12ma_can_use_small_alignment(const D3D12_RESOURCE_DESC* desc) noexcept
+{
+    if (!desc || desc->SampleDesc.Count != 1 || D3D12MA::LarpIsDepthOrPlanarFormat(desc->Format))
+        return 0;
+    return D3D12MA::CanUseSmallAlignment(*desc) ? 1 : 0;
+}
 
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic pop

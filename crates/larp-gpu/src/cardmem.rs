@@ -346,14 +346,25 @@ pub(crate) struct Sample {
     pub(crate) refused: u64,
     /// The pool's use in thousandths of its budget.
     pub(crate) pool_milli: u64,
-    /// The card's use is past the layer's target.
+    /// The card's use is past the layer's target (`f.used > f.target()`).
     pub(crate) card_over: bool,
+    /// The card's use is significantly past the layer's target
+    /// (`f.used > target + CARD_HARD_OVER_MARGIN`), warranting an immediate
+    /// calm reset rather than leaky decay.
+    pub(crate) card_hard: bool,
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
 /// The most the card past its target raises the pressure to (far and middle
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
+/// Excess over `Figures::target()` that counts as hard VRAM pressure and
+/// resets calm progress immediately (transient dips under this use leaky decay).
+const CARD_HARD_OVER_MARGIN: u64 = 128 << 20;
+/// Pool fill (in thousandths of budget) that holds the current pressure level
+/// even with zero refusals. Raised from 900 to 960 so a healthy 90-95%
+/// streaming pool with DXGI VRAM headroom cleanly recovers `thin_lvl 2 -> 1 -> 0`.
+const POOL_HOLD_MILLI: u64 = 960;
 const RAISE_FRAMES: u32 = 8;
 /// Consecutive frames over the VRAM target required before raising pressure
 /// due to `card_over` alone (avoids transient spikes triggering mip thinning).
@@ -364,7 +375,9 @@ const CARD_OVER_RAISE_FRAMES: u32 = 45;
 const POST_RAISE_COOLDOWN: u32 = 180;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
-const MOST_BOUNCES: u32 = 3;
+const MOST_BOUNCES: u32 = 2;
+/// Sustained frames without any raise required to decay one bounce step.
+const BOUNCE_DECAY_FRAMES: u32 = 1800;
 
 impl Default for Pressure {
     fn default() -> Self {
@@ -394,6 +407,12 @@ impl Pressure {
     fn step_inner(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
         self.since_raise = self.since_raise.saturating_add(1);
+        if self.bounces > 0
+            && self.since_raise >= BOUNCE_DECAY_FRAMES
+            && self.since_raise.is_multiple_of(BOUNCE_DECAY_FRAMES)
+        {
+            self.bounces -= 1;
+        }
         // The card past its target raises only to CARD_OVER_MOST and holds
         // there: much of its use is no streamed texture's (the runtime's,
         // the title's targets and geometry), and thinning the near ones for
@@ -401,7 +420,11 @@ impl Pressure {
         let refused_pressed = s.refused > 0;
         let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
         if refused_pressed || card_pressed {
-            self.calm = 0;
+            if refused_pressed || s.card_hard {
+                self.calm = 0;
+            } else {
+                self.calm = self.calm.saturating_sub(2);
+            }
             if refused_pressed {
                 self.hot += 1;
             } else {
@@ -420,6 +443,7 @@ impl Pressure {
             if raise_refused || raise_card {
                 self.hot = 0;
                 self.card_hot = 0;
+                self.calm = 0;
                 self.since_raise = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
@@ -431,12 +455,23 @@ impl Pressure {
         }
         self.hot = 0;
         self.card_hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
-            // Full but taking what it asks: hold.
-            self.calm = 0;
+        let card_clear = !s.card_over;
+        if s.pool_milli >= POOL_HOLD_MILLI || (!card_clear && self.level <= CARD_OVER_MOST) {
+            // Full or mildly over target: decay calm gradually instead of
+            // wiping all recovery progress on a single-frame spike; hard
+            // over-target resets calm immediately.
+            if s.card_hard && s.card_over {
+                self.calm = 0;
+            } else {
+                self.calm = self.calm.saturating_sub(2);
+            }
             return None;
         }
-        self.calm += 1;
+        if self.level > 0 {
+            self.calm = self.calm.saturating_add(1);
+        } else {
+            self.calm = 0;
+        }
         if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
             self.calm = 0;
             self.level -= 1;
@@ -470,7 +505,11 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let (card_over, card_hard) = figures().map_or((false, false), |f| {
+        let target = f.target();
+        let hard_limit = target.saturating_add(CARD_HARD_OVER_MARGIN).min(f.budget);
+        (f.used > target, f.used > hard_limit)
+    });
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % 600 == 0 {
         tracing::debug!(
@@ -483,7 +522,7 @@ pub(crate) fn pressure_tick(frame: u64) {
             "streaming pressure"
         );
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    if let Some(level) = p.step(Sample { refused, pool_milli, card_over, card_hard }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         crate::perflog::note_thin_level(u64::from(level));
         tracing::info!(
@@ -949,8 +988,8 @@ mod tests {
         );
     }
 
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false, card_hard: false };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false, card_hard: false };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -977,7 +1016,7 @@ mod tests {
     fn a_card_with_room_is_never_thinned() {
         let mut p = Pressure::default();
         assert!(run(&mut p, CALM, 10_000).is_empty());
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false, card_hard: false }, 10_000).is_empty());
         assert_eq!(p.level, 0);
     }
 
@@ -988,21 +1027,25 @@ mod tests {
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
         // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false, card_hard: false }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
         // The card past its target uses the longer `CARD_OVER_RAISE_FRAMES` threshold.
         let mut q = Pressure::default();
-        assert!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES).is_empty());
+        assert!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true, card_hard: false }, RAISE_FRAMES).is_empty());
         assert_eq!(
-            run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, CARD_OVER_RAISE_FRAMES - RAISE_FRAMES),
+            run(
+                &mut q,
+                Sample { refused: 0, pool_milli: 500, card_over: true, card_hard: false },
+                CARD_OVER_RAISE_FRAMES - RAISE_FRAMES
+            ),
             [1]
         );
     }
 
     #[test]
     fn card_over_requires_45_frames_and_180_frame_post_raise_cooldown() {
-        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_hard: false };
         let mut p = Pressure::default();
         // 44 frames over target is not enough; 45th frame raises to level 1.
         assert!(run(&mut p, OVER, CARD_OVER_RAISE_FRAMES - 1).is_empty());
@@ -1074,17 +1117,76 @@ mod tests {
 
     #[test]
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
-        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_hard: false };
         let mut p = Pressure::default();
         // Raised to the card's most and held there, however long.
         assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
-        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
+        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true, card_hard: false };
         assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn thin_level_2_recovers_to_0_with_healthy_95_percent_pool_and_transient_spikes() {
+        const OVER_MILD: Sample = Sample { refused: 0, pool_milli: 930, card_over: true, card_hard: false };
+        const OVER_HARD: Sample = Sample { refused: 0, pool_milli: 930, card_over: true, card_hard: true };
+        const HEALTHY_FULL: Sample = Sample { refused: 0, pool_milli: 950, card_over: false, card_hard: false };
+        const SATURATED: Sample = Sample { refused: 0, pool_milli: 960, card_over: false, card_hard: false };
+
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, OVER_MILD, CARD_OVER_RAISE_FRAMES + POST_RAISE_COOLDOWN), [1, 2]);
+        assert_eq!(p.level, 2);
+
+        // Pool at 96%+ still holds level 2.
+        assert!(run(&mut p, SATURATED, LOWER_FRAMES * 2).is_empty());
+        assert_eq!(p.level, 2);
+
+        // Healthy 95% pool with occasional 2-frame mild over-target spikes uses
+        // leaky decay (saturating_sub(2)) instead of wiping calm to 0, so it
+        // cleanly recovers 2 -> 1 -> 0.
+        let mut changes = Vec::new();
+        for frame in 0..1200 {
+            let sample = if frame % 60 < 2 { OVER_MILD } else { HEALTHY_FULL };
+            if let Some(lvl) = p.step(sample) {
+                changes.push(lvl);
+            }
+        }
+        assert_eq!(changes, vec![1, 0]);
+        assert_eq!(p.level, 0);
+
+        // A hard over-target spike still resets calm immediately.
+        let mut q = Pressure::default();
+        assert_eq!(run(&mut q, OVER_MILD, CARD_OVER_RAISE_FRAMES + POST_RAISE_COOLDOWN), [1, 2]);
+        assert!(run(&mut q, HEALTHY_FULL, LOWER_FRAMES - 1).is_empty());
+        assert!(q.step(OVER_HARD).is_none());
+        assert_eq!(q.calm, 0);
+        assert!(run(&mut q, HEALTHY_FULL, LOWER_FRAMES - 1).is_empty());
+        assert_eq!(q.step(HEALTHY_FULL), Some(1));
+    }
+
+    #[test]
+    fn bounces_cap_at_2_and_decay_after_sustained_calm() {
+        assert_eq!(MOST_BOUNCES, 2);
+        let mut p = Pressure::default();
+        run(&mut p, PRESSED, RAISE_FRAMES * 2);
+        assert_eq!(p.level, 2);
+        // Bounce twice to hit MOST_BOUNCES = 2.
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [1]);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [2]);
+        assert_eq!(p.bounces, 1);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES << 1), [1]);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [2]);
+        assert_eq!(p.bounces, 2);
+        // Sustained frames without a raise decay `bounces` once `since_raise` hits 1800.
+        let hold = Sample { refused: 0, pool_milli: POOL_HOLD_MILLI, card_over: false, card_hard: false };
+        assert!(run(&mut p, hold, BOUNCE_DECAY_FRAMES - 1).is_empty());
+        assert_eq!(p.bounces, 2);
+        assert!(p.step(hold).is_none());
+        assert_eq!(p.bounces, 1);
     }
 
     #[test]

@@ -153,13 +153,27 @@ fn orphaned(holders: usize, used: u64, now: u64) -> bool {
     holders == 1 && used + IDLE_FRAMES <= now
 }
 
-/// Whether [`Memory::orphans`] runs: `LARP_MEMORY_ORPHANS=1`, off unless
-/// set. A shader that reaches such a copy's pages after it is let go reads
-/// zeros for a frame where it read the copy's last contents, which no run
-/// in the world has been checked for yet (#468).
+fn orphans_let_go_from(value: Option<&std::ffi::OsStr>) -> bool {
+    !matches!(
+        larp_core::switch::word_in(
+            "LARP_MEMORY_ORPHANS",
+            value,
+            &["1", "true", "on", "yes", "0", "false", "off", "no"],
+        ),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Whether [`Memory::orphans`] runs: on by default so dead 4 MiB
+/// `shadow::LOOSE` windows are not pinned indefinitely by `Memory::copies`;
+/// set `LARP_MEMORY_ORPHANS=0` (or `off`/`false`/`no`) to disable.
 fn orphans_let_go() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MEMORY_ORPHANS").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")))
+    *ON.get_or_init(|| {
+        let on = orphans_let_go_from(std::env::var_os("LARP_MEMORY_ORPHANS").as_deref());
+        tracing::info!(on, "memory directory: orphan copy reclamation (LARP_MEMORY_ORPHANS)");
+        on
+    })
 }
 
 /// What [`Memory::orphans`] gave, let go when dropped: declared before the
@@ -929,5 +943,16 @@ mod tests {
         // Named in a frame after the one asked about (another thread moved
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
+    }
+
+    #[test]
+    fn orphans_let_go_defaults_on_and_allows_opt_out() {
+        use std::ffi::OsStr;
+        for on in [None, Some(""), Some("   "), Some("1"), Some(" 1 "), Some("on"), Some("TRUE"), Some("yes")] {
+            assert!(orphans_let_go_from(on.map(OsStr::new)), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "FALSE", "no", "No"] {
+            assert!(!orphans_let_go_from(Some(OsStr::new(off))), "{off:?}");
+        }
     }
 }

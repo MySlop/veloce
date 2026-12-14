@@ -28,9 +28,9 @@
 // - the title memory by address (t254, u253) and the group-shared memory, which only the walks
 //   read and wrote, are not bound or declared.
 // The rest is the translation as it came: every name is a number of the decompile.
-// DXR nearest-hit (skuza-oss/vodka PR #574): resolve the nearest accepted
-// back-face-culled hit because downstream shading consumes the committed hit
-// distance or material.
+// DXR primary/secondary hit policy: primary scene0 (rq1) uses first-hit early-out
+// because CommittedRayT() is unused, while secondary scene1 (rq2) keeps nearest-hit
+// (skuza-oss/vodka PR #574) because downstream shadow fade consumes CommittedRayT().
 
 #include "view_heap_layout.hlsli"
 
@@ -476,9 +476,12 @@ void comp_main()
                         if (_1159 && (0.0f <= _1082) && (_1082 < _1167) && !any(isnan(rq1_origin)) && !any(isnan(rq1_direction)))
                         {
                             uint rq1_count = 0u;
-                            RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
+                            uint rq1_rec_slot = min(asuint(asfloat(_39.Load<uint>((_1022 >> 2u) * 4 + 0))), NULL_SLOT);
+                            uint rq1_mat_slot = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                            uint rq1_uv_slot = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq1;
                             RayDesc rq1_ray = { rq1_origin, _1082, rq1_direction, _1167 };
-                            rq1.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq1_ray);
+                            rq1.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq1_ray);
                             while (rq1.Proceed())
                             {
                                 // The walk's stop: it counts its passes (v31) and ends the lane with nothing committed when
@@ -509,12 +512,12 @@ void comp_main()
                                 bool _3672 = true;
                                 uint _3831 = (16383u & asuint(asfloat(_3727))) + _3830;
                                 uint _3832 = _3831 * 116u;
-                                uint _3840 = min(asuint(asfloat(_39.Load<uint>((_1022 >> 2u) * 4 + 0))), NULL_SLOT);
+                                uint _3840 = rq1_rec_slot;
                                 bool _3849 = 0u == (32u & asuint(asfloat(heap_srv_raw(_3840).Load<uint>(shifted(_3840, (min((_3832 + 4u), 2147483584u) >> 2u) * 4 + 0)))));
                                 uint _3869;
                                 if (_3849)
                                 {
-                                    uint _3855 = min(asuint(asfloat(_39.Load<uint>((_1022 >> 2u) * 4 + 0))), NULL_SLOT);
+                                    uint _3855 = rq1_rec_slot;
                                     _3869 = (_3669 && (_3670 && (_3672 && (3u == (7u & asuint(asfloat(heap_srv_raw(_3855).Load<uint>(shifted(_3855, (min(_3832, 2147483584u) >> 2u) * 4 + 0))))))))) ? 4294967295u : 0u;
                                 }
                                 else
@@ -532,14 +535,14 @@ void comp_main()
                                     uint _3915 = rq1.CandidateInstanceID(); // instance +48 (console 0x150C): InstanceID
                                     float _3922 = mad(_975, _3666, _1149);
                                     uint _3923 = ((_3915 >> 10u) & 8191u) * 68u;
-                                    uint _3931 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                    uint _3931 = rq1_mat_slot;
                                     float _3948 = mad(_990, _3666, _1150);
                                     uint _3949 = ((asuint(asfloat(heap_srv_raw(_3931).Load<uint>(shifted(_3931, (min((_3923 + 60u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) + (1023u & _3915)) << 5u;
-                                    uint _3955 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                    uint _3955 = rq1_uv_slot;
                                     float4 _4018 = heap_tex2d(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_3931).Load<uint>(shifted(_3931, (min((_3923 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min(_3949, 2147483584u) >> 2u) * 4 + 0))), _3880, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 4u), 2147483584u) >> 2u) * 4 + 0))), _3922, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 8u), 2147483584u) >> 2u) * 4 + 0))), _3948, asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 16u), 2147483584u) >> 2u) * 4 + 0))), _3880, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 20u), 2147483584u) >> 2u) * 4 + 0))), _3922, mad(asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 24u), 2147483584u) >> 2u) * 4 + 0))), _3948, asfloat(heap_srv_raw(_3955).Load<uint>(shifted(_3955, (min((_3949 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
                                     uint _4021 = asuint(_4018.x);
                                     uint _4074 = asuint(_4018.y);
-                                    uint _4127 = min(asuint(asfloat(_39.Load<uint>((_1022 >> 2u) * 4 + 0))), NULL_SLOT);
+                                    uint _4127 = rq1_rec_slot;
                                     uint _4135 = ((uint(asuint16(float16_t(asfloat(_4021)))) | (uint(asuint16(float16_t(asfloat(_4074)))) << 16u)) >> 16u) & 65535u;
                                     _4143 = (_3669 && (_3670 && (_3672 && (spvUnpackHalf2x16(_4135).x >= asfloat(heap_srv_raw(_4127).Load<uint>(shifted(_4127, (min(((_3869 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))))) ? 4294967295u : 0u;
                                 }
@@ -547,6 +550,7 @@ void comp_main()
                                 if (4294967295u == _4143)
                                 {
                                     rq1.CommitNonOpaqueTriangleHit();
+                                    rq1.Abort();
                                 }
                             }
                             rq1_hit = rq1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
@@ -670,6 +674,9 @@ void comp_main()
                                 if ((0.0f <= _1153) && (_1153 < _4636) && !any(isnan(rq2_origin)) && !any(isnan(rq2_direction)))
                                 {
                                     uint rq2_count = 0u;
+                                    uint rq2_rec_slot = min(asuint(asfloat(_39.Load<uint>((_1022 >> 2u) * 4 + 0))), NULL_SLOT);
+                                    uint rq2_mat_slot = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                    uint rq2_uv_slot = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
                                     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq2;
                                     RayDesc rq2_ray = { rq2_origin, _1153, rq2_direction, _4636 };
                                     rq2.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xA0u, rq2_ray);
@@ -695,12 +702,12 @@ void comp_main()
                                         bool _7153 = true;
                                         uint _7310 = (16383u & asuint(asfloat(_7207))) + _7309;
                                         uint _7311 = _7310 * 116u;
-                                        uint _7318 = min(asuint(asfloat(_39.Load<uint>((_1022 >> 2u) * 4 + 0))), NULL_SLOT);
+                                        uint _7318 = rq2_rec_slot;
                                         bool _7327 = 0u == (32u & asuint(asfloat(heap_srv_raw(_7318).Load<uint>(shifted(_7318, (min((_7311 + 4u), 2147483584u) >> 2u) * 4 + 0)))));
                                         uint _7347;
                                         if (_7327)
                                         {
-                                            uint _7333 = min(asuint(asfloat(_39.Load<uint>((_1022 >> 2u) * 4 + 0))), NULL_SLOT);
+                                            uint _7333 = rq2_rec_slot;
                                             _7347 = (_7150 && (_7151 && (_7153 && (3u == (7u & asuint(asfloat(heap_srv_raw(_7333).Load<uint>(shifted(_7333, (min(_7311, 2147483584u) >> 2u) * 4 + 0))))))))) ? 4294967295u : 0u;
                                         }
                                         else
@@ -718,14 +725,14 @@ void comp_main()
                                             uint _7392 = rq2.CandidateInstanceID(); // instance +48 (console 0x2634): InstanceID
                                             float _7397 = mad(_975, _7147, _1149);
                                             uint _7398 = ((_7392 >> 10u) & 8191u) * 68u;
-                                            uint _7406 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                            uint _7406 = rq2_mat_slot;
                                             float _7423 = mad(_990, _7147, _1150);
                                             uint _7424 = ((asuint(asfloat(heap_srv_raw(_7406).Load<uint>(shifted(_7406, (min((_7398 + 60u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) + (1023u & _7392)) << 5u;
-                                            uint _7430 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                            uint _7430 = rq2_uv_slot;
                                             float4 _7492 = heap_tex2d(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_7406).Load<uint>(shifted(_7406, (min((_7398 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min(_7424, 2147483584u) >> 2u) * 4 + 0))), _7357, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 4u), 2147483584u) >> 2u) * 4 + 0))), _7397, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 8u), 2147483584u) >> 2u) * 4 + 0))), _7423, asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 16u), 2147483584u) >> 2u) * 4 + 0))), _7357, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 20u), 2147483584u) >> 2u) * 4 + 0))), _7397, mad(asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 24u), 2147483584u) >> 2u) * 4 + 0))), _7423, asfloat(heap_srv_raw(_7430).Load<uint>(shifted(_7430, (min((_7424 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
                                             uint _7495 = asuint(_7492.x);
                                             uint _7539 = asuint(_7492.y);
-                                            uint _7591 = min(asuint(asfloat(_39.Load<uint>((_1022 >> 2u) * 4 + 0))), NULL_SLOT);
+                                            uint _7591 = rq2_rec_slot;
                                             uint _7599 = ((uint(asuint16(float16_t(asfloat(_7495)))) | (uint(asuint16(float16_t(asfloat(_7539)))) << 16u)) >> 16u) & 65535u;
                                             _7607 = (_7150 && (_7151 && (_7153 && (spvUnpackHalf2x16(_7599).x >= asfloat(heap_srv_raw(_7591).Load<uint>(shifted(_7591, (min(((_7347 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))))) ? 4294967295u : 0u;
                                         }

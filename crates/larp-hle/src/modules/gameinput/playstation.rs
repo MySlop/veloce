@@ -868,7 +868,8 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     })
 }
 
-/// How far a DualSense trigger has to travel to read as fully pressed: 95%.
+/// How far a DualSense trigger has to travel to read as fully pressed without
+/// active adaptive-trigger resistance: 92% (raw `>= 235/255`).
 ///
 /// The Xbox build's input checks ask for a press of very nearly 1.0 in
 /// places, and a DualSense trigger often stops a few percent short of its
@@ -878,15 +879,43 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
 /// 255 under a title's resistance, and neither the title's hold-both prompt
 /// nor its workout reps (no resistance) counted.
 #[cfg(any(windows, test))]
-const FULL_PRESS: f32 = 0.95;
+const FULL_PRESS: f32 = 0.92;
 
-/// Rescales both triggers so that [`FULL_PRESS`] of their travel reads as
-/// 1.0, keeping the pull proportional below it.
+/// How far a DualSense trigger has to travel to read as fully pressed while an
+/// active adaptive-trigger resistance effect (`0x21`/`0x25`/`0x26`) pushes back
+/// against the finger: 85% (raw `>= 217/255`).
 #[cfg(any(windows, test))]
+const FULL_PRESS_RESISTED: f32 = 0.85;
+
+/// Whether `effect` applies physical motor resistance (`0x21` Feedback, `0x25`
+/// Weapon, or `0x26` Vibration). The startup sentinel `[0xFF; 11]`, idle
+/// `[0; 11]`, and explicit release `0x05` are not resisted.
+#[cfg(any(windows, test))]
+fn trigger_resisted(effect: Trigger) -> bool {
+    matches!(effect[0], 0x21 | 0x25 | 0x26)
+}
+
+/// Rescales each trigger so that [`FULL_PRESS`] (or [`FULL_PRESS_RESISTED`]
+/// while an adaptive-trigger resistance effect is active on that trigger) of
+/// its travel reads as 1.0, keeping the pull proportional below it.
+#[cfg(any(windows, test))]
+fn full_press_short_of_end_for(state: &mut PadState, left_resisted: bool, right_resisted: bool) {
+    let stretch = |value: f32, resisted: bool| {
+        let full = if resisted {
+            FULL_PRESS_RESISTED
+        } else {
+            FULL_PRESS
+        };
+        (value / full).min(1.0)
+    };
+    state.left_trigger = stretch(state.left_trigger, left_resisted);
+    state.right_trigger = stretch(state.right_trigger, right_resisted);
+}
+
+/// Rescales both triggers using the unresisted [`FULL_PRESS`] ceiling.
+#[cfg(test)]
 fn full_press_short_of_end(state: &mut PadState) {
-    let stretch = |value: f32| (value / FULL_PRESS).min(1.0);
-    state.left_trigger = stretch(state.left_trigger);
-    state.right_trigger = stretch(state.right_trigger);
+    full_press_short_of_end_for(state, false, false);
 }
 
 /// The Bluetooth address in a pairing feature report (0x09, the address at
@@ -957,6 +986,7 @@ pub(super) fn rumble_report(
     rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None)
 }
 
+#[cfg(test)]
 pub(super) fn rumble_report_with_lightbar(
     pad: Sony,
     bluetooth: bool,
@@ -966,7 +996,19 @@ pub(super) fn rumble_report_with_lightbar(
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
 ) -> Vec<u8> {
-    let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
+    rumble_report_with_lightbar_seq(pad, bluetooth, length, (low, high), triggers, lightbar, 0)
+}
+
+pub(super) fn rumble_report_with_lightbar_seq(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    motors: (u16, u16),
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+    bt_seq: u8,
+) -> Vec<u8> {
+    let (low, high) = ((motors.0 >> 8) as u8, (motors.1 >> 8) as u8);
     let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
         48
     } else {
@@ -981,7 +1023,9 @@ pub(super) fn rumble_report_with_lightbar(
         }
         (Sony::DualSense, true) => {
             r[0] = 0x31;
-            r[1] = 0x00; // sequence 0
+            // Upper nibble carries the 4-bit BT output sequence tag (0..=15),
+            // matching Linux `hid-playstation` (`ds_output_report_bt.seq_tag`).
+            r[1] = (bt_seq & 0x0F) << 4;
             r[2] = 0x10; // the tag Sony's driver sends
             3
         }
@@ -1053,24 +1097,80 @@ pub(super) fn rumble_report_with_lightbar(
 /// Builds the shutdown output report sent when the game exits: stops both
 /// rumble motors, explicitly releases both DualSense adaptive triggers (`0x05`),
 /// and optionally restores the default light bar colour if the title changed it.
+#[cfg(test)]
 pub(super) fn release_report(
     pad: Sony,
     bluetooth: bool,
     length: usize,
     reset_lightbar: bool,
 ) -> Vec<u8> {
-    rumble_report_with_lightbar(
+    release_report_seq(pad, bluetooth, length, reset_lightbar, 0)
+}
+
+pub(super) fn release_report_seq(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    reset_lightbar: bool,
+    bt_seq: u8,
+) -> Vec<u8> {
+    rumble_report_with_lightbar_seq(
         pad,
         bluetooth,
         length,
-        0,
-        0,
+        (0, 0),
         Triggers {
             left: effect_off(),
             right: effect_off(),
         },
         reset_lightbar.then_some(LIGHTBAR_DEFAULT),
+        bt_seq,
     )
+}
+
+/// Backoff after a failed HID output write so a stalling/unresponsive link
+/// never retries every 33 ms.
+#[cfg(any(windows, test))]
+const WRITE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether an output update stops active rumble or releases at least one
+/// adaptive trigger (`0x05` after [`resolve_trigger_transition`]) and should
+/// bypass the normal output write throttle when the link is healthy.
+#[cfg(any(windows, test))]
+fn is_stop_transition(
+    sent: (u16, u16),
+    wanted: (u16, u16),
+    sent_triggers: Triggers,
+    wanted_triggers: Triggers,
+    outgoing_triggers: Triggers,
+) -> bool {
+    (wanted == (0, 0) && sent != (0, 0))
+        || (wanted_triggers != sent_triggers
+            && (outgoing_triggers.left[0] == 0x05 || outgoing_triggers.right[0] == 0x05))
+}
+
+/// Whether the output writer should issue a HID write now given dirty state,
+/// stop priority, failure backoff, and time elapsed since the last write.
+#[cfg(any(windows, test))]
+fn output_write_due(
+    output_dirty: bool,
+    is_stop: bool,
+    write_failed: bool,
+    elapsed_since_write: Option<std::time::Duration>,
+    write_interval: std::time::Duration,
+) -> bool {
+    if !output_dirty {
+        return false;
+    }
+    if is_stop && !write_failed {
+        return true;
+    }
+    let interval = if write_failed {
+        WRITE_RETRY_BACKOFF
+    } else {
+        write_interval
+    };
+    elapsed_since_write.is_none_or(|elapsed| elapsed >= interval)
 }
 
 #[cfg(windows)]
@@ -1167,16 +1267,19 @@ pub(super) fn read_xinput_slots<T>(
 #[cfg(any(windows, test))]
 pub(super) fn hid_for_slot(
     slot: usize,
-    pads: &[(u64, PadState)],
+    pads: &[(u64, u32, PadState)],
     owner: impl Fn(usize) -> u64,
-) -> Option<(u64, PadState)> {
+) -> Option<(u64, u32, PadState)> {
     if pads.is_empty() {
         return None;
     }
     let current = owner(slot);
     pads.iter()
-        .find(|(id, _)| *id == current)
-        .or_else(|| pads.iter().find(|(id, _)| !(0..super::PADS).any(|i| owner(i) == *id)))
+        .find(|(id, _, _)| *id == current)
+        .or_else(|| {
+            pads.iter()
+                .find(|(id, _, _)| !(0..super::PADS).any(|i| owner(i) == *id))
+        })
         .copied()
 }
 
@@ -1219,8 +1322,8 @@ pub(super) fn slots(
 
 #[cfg(windows)]
 mod host {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -1247,10 +1350,11 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, full_press_short_of_end, lightbar, mac,
-        parse, raw_clicks, release_report, resolve_trigger_transition, rumble_report_with_lightbar,
-        serial_mac, sync_active_hooks, triggers,
+        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, WRITE_RETRY_BACKOFF,
+        apply_split_click, clear_effects, dongle_empty, effect_off, enabled,
+        full_press_short_of_end_for, is_stop_transition, lightbar, mac, output_write_due, parse,
+        raw_clicks, release_report_seq, resolve_trigger_transition,
+        rumble_report_with_lightbar_seq, serial_mac, sync_active_hooks, trigger_resisted, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1277,6 +1381,13 @@ mod host {
         mac: Option<[u8; 6]>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
+        /// Button bitmask from the previous HID input report (for rising-edge detection).
+        prev_buttons: u32,
+        /// Rising-edge button presses observed since the last poll consumed them,
+        /// merged on consume and cleared so brief taps between 8 ms polls are not lost.
+        latched_buttons: u32,
+        /// Monotonic count of input state changes (or rising edges) seen on this pad.
+        packet: u32,
         /// Active virtual D-pad button pulse emitted by a touchpad swipe, merged
         /// on poll until its expiration so it never sticks if HID reports pause.
         touch_pulse: Option<(u32, Instant)>,
@@ -1286,6 +1397,34 @@ mod host {
         /// Set by the reader once it leaves the read loop to send its final
         /// exit release report, so a retry cancel cannot abort that write.
         releasing: bool,
+    }
+
+    impl Pad {
+        /// Applies one parsed HID input report (or `None` when silent/empty) to
+        /// this pad, latching rising button edges and advancing `packet` on change,
+        /// returning the motor speeds the title wants.
+        fn apply_report(
+            &mut self,
+            state: Option<PadState>,
+            pulse: Option<Option<(u32, Instant)>>,
+        ) -> (u16, u16) {
+            if let Some(s) = state {
+                let rising = s.buttons & !self.prev_buttons;
+                self.prev_buttons = s.buttons;
+                self.latched_buttons |= rising;
+                if self.state != Some(s) || rising != 0 {
+                    self.packet = self.packet.wrapping_add(1);
+                }
+            } else {
+                self.prev_buttons = 0;
+                self.latched_buttons = 0;
+            }
+            self.state = state;
+            if let Some(pulse) = pulse {
+                self.touch_pulse = pulse;
+            }
+            self.rumble
+        }
     }
 
     /// The open pads, in the order they were found.
@@ -1302,27 +1441,29 @@ mod host {
     /// and a log line each time) while that pad stays open.
     static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
 
-    fn fill_states_at(pads: &[Pad], now: Instant, out: &mut Vec<(u64, PadState)>) {
+    fn fill_states_at(pads: &mut [Pad], now: Instant, out: &mut Vec<(u64, u32, PadState)>) {
         out.clear();
-        out.extend(pads.iter().filter_map(|pad| {
+        out.extend(pads.iter_mut().filter_map(|pad| {
             let mut state = pad.state?;
+            let latched = std::mem::take(&mut pad.latched_buttons);
+            state.buttons |= latched;
             if let Some((buttons, expires)) = pad.touch_pulse
                 && now < expires
             {
                 state.buttons |= buttons;
             }
-            Some((pad.id, state))
+            Some((pad.id, pad.packet, state))
         }));
     }
 
-    fn fill_states(pads: &[Pad], out: &mut Vec<(u64, PadState)>) {
+    fn fill_states(pads: &mut [Pad], out: &mut Vec<(u64, u32, PadState)>) {
         fill_states_at(pads, Instant::now(), out);
     }
 
-    /// Fills `out` with the open pads' latest states and connection ids, oldest
-    /// connection first, without the pads that are silent or yet to report;
-    /// the first call starts looking for them.
-    pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
+    /// Fills `out` with the open pads' latest states, connection ids and packet
+    /// counts, oldest connection first, without the pads that are silent or yet
+    /// to report; the first call starts looking for them.
+    pub(in super::super) fn pads_into(out: &mut Vec<(u64, u32, PadState)>) {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             std::thread::spawn(|| {
                 while !RELEASING.load(Ordering::Acquire) {
@@ -1332,8 +1473,8 @@ mod host {
             });
         });
         LazyLock::force(&STARTED);
-        let pads = lock();
-        fill_states(&pads, out)
+        let mut pads = lock();
+        fill_states(&mut pads, out)
     }
 
     /// Asks pad `id` (a connection id from [`pads_into`]) to run its motors at
@@ -1416,6 +1557,9 @@ mod host {
             path: Vec::new(),
             mac: None,
             state: None,
+            prev_buttons: 0,
+            latched_buttons: 0,
+            packet: 0,
             touch_pulse: None,
             rumble: (0x8000, 0x4000),
             releasing,
@@ -1437,25 +1581,29 @@ mod host {
             path: Vec::new(),
             mac: None,
             state,
+            prev_buttons: 0,
+            latched_buttons: 0,
+            packet: 7,
             touch_pulse,
             rumble: (0, 0),
             releasing: false,
         };
         let t0 = Instant::now();
-        let pads = [
+        let mut pads = [
             pad(1, Some(state), Some((super::UP, t0 + Duration::from_millis(80)))),
             pad(2, None, Some((super::DOWN, t0 + Duration::from_millis(80)))),
         ];
         let mut out = Vec::with_capacity(2);
-        out.push((99, PadState::default()));
+        out.push((99, 0, PadState::default()));
         let pointer = out.as_ptr();
         let capacity = out.capacity();
 
-        fill_states_at(&pads, t0 + Duration::from_millis(20), &mut out);
+        fill_states_at(&mut pads, t0 + Duration::from_millis(20), &mut out);
         assert_eq!(
             out,
             [(
                 1,
+                7,
                 PadState {
                     buttons: 0x4 | super::UP,
                     ..Default::default()
@@ -1466,8 +1614,65 @@ mod host {
         assert_eq!(out.as_ptr(), pointer);
 
         // Once expired, the swipe pulse stops merging automatically even without new HID reports.
-        fill_states_at(&pads, t0 + Duration::from_millis(80), &mut out);
-        assert_eq!(out, [(1, state)]);
+        fill_states_at(&mut pads, t0 + Duration::from_millis(80), &mut out);
+        assert_eq!(out, [(1, 7, state)]);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn pad_latches_rising_button_edges_and_drains_on_poll() {
+        let mut pads = [Pad {
+            id: 42,
+            handle: 0,
+            path: Vec::new(),
+            mac: None,
+            state: None,
+            prev_buttons: 0,
+            latched_buttons: 0,
+            packet: 0,
+            touch_pulse: None,
+            rumble: (0, 0),
+            releasing: false,
+        }];
+        let l2 = PadState {
+            left_trigger: 1.0,
+            ..Default::default()
+        };
+        let l2_cross = PadState {
+            buttons: super::A,
+            left_trigger: 1.0,
+            ..Default::default()
+        };
+
+        // Holding L2 advances packet once; repeating identical report does not.
+        pads[0].apply_report(Some(l2), None);
+        assert_eq!(pads[0].packet, 1);
+        pads[0].apply_report(Some(l2), None);
+        assert_eq!(pads[0].packet, 1);
+
+        // Quick Cross tap pressed and released between two polls: rising edge stays latched.
+        pads[0].apply_report(Some(l2_cross), None);
+        assert_eq!(pads[0].packet, 2);
+        pads[0].apply_report(Some(l2), None);
+        assert_eq!(pads[0].packet, 3);
+        assert_eq!(pads[0].latched_buttons, super::A);
+
+        let now = Instant::now();
+        let mut out = Vec::new();
+        fill_states_at(&mut pads, now, &mut out);
+        assert_eq!(out, [(42, 3, l2_cross)]);
+        assert_eq!(pads[0].latched_buttons, 0);
+
+        // Next poll observes clean release without sticking.
+        fill_states_at(&mut pads, now, &mut out);
+        assert_eq!(out, [(42, 3, l2)]);
+
+        // Silent / empty report clears latch and previous buttons cleanly.
+        pads[0].apply_report(Some(l2_cross), None);
+        assert_eq!(pads[0].latched_buttons, super::A);
+        pads[0].apply_report(None, None);
+        assert_eq!(pads[0].prev_buttons, 0);
+        assert_eq!(pads[0].latched_buttons, 0);
     }
 
     #[cfg(test)]
@@ -1675,6 +1880,9 @@ mod host {
                             path: path.clone(),
                             mac,
                             state: None,
+                            prev_buttons: 0,
+                            latched_buttons: 0,
+                            packet: 0,
                             touch_pulse: None,
                             rumble: (0, 0),
                             releasing: false,
@@ -1734,10 +1942,198 @@ mod host {
         bluetooth: bool,
     }
 
-    /// Reads reports until the pad goes away, then forgets it. Between
-    /// reports it sends the pad the motor speeds the title asked for, when
-    /// they changed: here rather than on the title's thread, which a write
-    /// to a pad that went quiet would hold up.
+    /// Desired HID output state handed from the reader thread to the dedicated
+    /// per-pad writer thread so overlapped `WriteFile` calls never stall `ReadFile`.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct OutputDesired {
+        rumble: (u16, u16),
+        triggers: Triggers,
+        lightbar: Option<[u8; 3]>,
+    }
+
+    struct OutputShared {
+        desired: Option<OutputDesired>,
+        stop: bool,
+        /// Next DualSense BT 4-bit output report sequence counter, handed back
+        /// to the reader thread on exit so final release reports continue it.
+        bt_seq: u8,
+        /// Last lightbar successfully sent to the pad, handed back on exit so
+        /// the shutdown release report knows whether to restore default blue.
+        sent_lightbar: Option<[u8; 3]>,
+    }
+
+    struct OutputChannel {
+        state: Mutex<OutputShared>,
+        wake: Condvar,
+        /// Bit 0 = left trigger resisted, bit 1 = right trigger resisted.
+        resisted: AtomicU8,
+    }
+
+    fn push_desired(
+        channel: &OutputChannel,
+        last: &mut Option<OutputDesired>,
+        rumble: (u16, u16),
+    ) {
+        let desired = OutputDesired {
+            rumble,
+            triggers: triggers(),
+            lightbar: lightbar(),
+        };
+        if *last != Some(desired) {
+            *last = Some(desired);
+            let mut shared = channel
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            shared.desired = Some(desired);
+            channel.wake.notify_one();
+        }
+    }
+
+    /// Dedicated per-pad HID output writer thread. Uses overlapped `WriteFile`
+    /// with its own `OVERLAPPED` and `wrote` event on the shared `FILE_FLAG_OVERLAPPED`
+    /// HID handle so 10-40 ms Bluetooth writes never block `ReadFile`.
+    fn write_loop(
+        raw_handle: usize,
+        raw_wrote: usize,
+        link: Link,
+        output_len: usize,
+        channel: Arc<OutputChannel>,
+    ) {
+        let handle = raw_handle as HANDLE;
+        let wrote = raw_wrote as HANDLE;
+        let Link {
+            pad: kind,
+            bluetooth,
+            ..
+        } = link;
+        // Rate-limit HID output reports so Bluetooth is never flooded by 250-500 Hz
+        // rumble/trigger/lightbar updates (which chokes Windows BT HID and causes
+        // "not answering" disconnects); stop/release transitions send immediately.
+        let write_interval = if bluetooth {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(8)
+        };
+        // The speeds and effects the pad was sent last (a new connection's
+        // motors are still). Treat both triggers as previously active so the
+        // first report releases any leftover resistance (#1285).
+        let mut sent = (0u16, 0u16);
+        let mut sent_triggers = Triggers {
+            left: [0xFF; 11],
+            right: [0xFF; 11],
+        };
+        let mut sent_lightbar: Option<[u8; 3]> = None;
+        let mut write_failed = false;
+        let mut last_write: Option<Instant> = None;
+        let mut bt_seq: u8 = 0;
+
+        loop {
+            let (desired, outgoing_triggers) = {
+                let mut shared = channel
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                loop {
+                    if shared.stop || RELEASING.load(Ordering::Acquire) {
+                        shared.bt_seq = bt_seq;
+                        shared.sent_lightbar = sent_lightbar;
+                        return;
+                    }
+                    if let Some(d) = shared.desired {
+                        let need_lightbar = d.lightbar.is_some() && d.lightbar != sent_lightbar;
+                        let output_dirty =
+                            d.rumble != sent || d.triggers != sent_triggers || need_lightbar;
+                        if output_dirty {
+                            let outgoing_triggers =
+                                resolve_trigger_transition(sent_triggers, d.triggers);
+                            let is_stop = is_stop_transition(
+                                sent,
+                                d.rumble,
+                                sent_triggers,
+                                d.triggers,
+                                outgoing_triggers,
+                            );
+                            let elapsed = last_write.map(|t| t.elapsed());
+                            if output_write_due(
+                                true,
+                                is_stop,
+                                write_failed,
+                                elapsed,
+                                write_interval,
+                            ) {
+                                break (d, outgoing_triggers);
+                            }
+                            let interval = if write_failed {
+                                WRITE_RETRY_BACKOFF
+                            } else {
+                                write_interval
+                            };
+                            let remaining =
+                                interval.saturating_sub(elapsed.unwrap_or(Duration::ZERO));
+                            let (guard, _) = channel
+                                .wake
+                                .wait_timeout(shared, remaining)
+                                .unwrap_or_else(PoisonError::into_inner);
+                            shared = guard;
+                            continue;
+                        }
+                    }
+                    shared = channel
+                        .wake
+                        .wait(shared)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+
+            if RELEASING.load(Ordering::Acquire) {
+                let mut shared = channel
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                shared.bt_seq = bt_seq;
+                shared.sent_lightbar = sent_lightbar;
+                return;
+            }
+            let report = rumble_report_with_lightbar_seq(
+                kind,
+                bluetooth,
+                output_len,
+                desired.rumble,
+                outgoing_triggers,
+                desired.lightbar,
+                bt_seq,
+            );
+            if kind == Sony::DualSense && bluetooth {
+                bt_seq = bt_seq.wrapping_add(1) & 0x0F;
+            }
+            let ok = write(handle, wrote, &report);
+            last_write = Some(Instant::now());
+            if ok {
+                sent = desired.rumble;
+                sent_triggers = desired.triggers;
+                if desired.lightbar.is_some() {
+                    sent_lightbar = desired.lightbar;
+                }
+                write_failed = false;
+                let flags = u8::from(trigger_resisted(sent_triggers.left))
+                    | (u8::from(trigger_resisted(sent_triggers.right)) << 1);
+                channel.resisted.store(flags, Ordering::Release);
+            } else if !write_failed && !RELEASING.load(Ordering::Acquire) {
+                write_failed = true;
+                tracing::info!(
+                    pad = kind.name(),
+                    bluetooth,
+                    "a PlayStation pad rumble report did not go out"
+                );
+            }
+        }
+    }
+
+    /// Reads reports until the pad goes away, then forgets it. Output writes
+    /// (rumble, adaptive triggers, light bar) run on a dedicated per-pad writer
+    /// thread on the same `FILE_FLAG_OVERLAPPED` handle so Bluetooth write
+    /// latency never stalls `ReadFile`.
     fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
         let Link {
             pad: kind,
@@ -1747,13 +2143,10 @@ mod host {
         // Sets the state (and optional touchpad pulse update), returning the
         // motor speeds the title wants.
         let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>| {
-            lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
-                pad.state = state;
-                if let Some(pulse) = pulse {
-                    pad.touch_pulse = pulse;
-                }
-                pad.rumble
-            })
+            lock()
+                .iter_mut()
+                .find(|pad| pad.id == id)
+                .map(|pad| pad.apply_report(state, pulse))
         };
         let touchpad_mode = super::super::touchpad::mode();
         let mut touchpad = super::super::touchpad::TouchpadTracker::new();
@@ -1764,32 +2157,39 @@ mod host {
                 CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
             )
         };
-        // The speeds and effects the pad was sent last (a new connection's
-        // motors are still) and the ones the title wants.
-        let (mut sent, mut wanted) = ((0, 0), (0, 0));
-        // A pad keeps the last trigger effect it was sent (a run that ended,
-        // or crashed, with one set leaves it stiff); as if one were set, so
-        // the first report releases both triggers.
-        let mut sent_triggers = Triggers {
-            left: [0xFF; 11],
-            right: [0xFF; 11],
-        };
-        let mut sent_lightbar: Option<[u8; 3]> = None;
-        let mut write_failed = false;
-        // Rate-limit HID output reports so Bluetooth is never flooded by 250–500 Hz
-        // rumble/trigger/lightbar updates (which chokes Windows BT HID and causes
-        // "not answering" disconnects); stop/release transitions send immediately.
-        let write_interval = if bluetooth {
-            Duration::from_millis(33)
+        let mut wanted = (0u16, 0u16);
+        let mut last_desired: Option<OutputDesired> = None;
+        let writer = if reports.output > 0 && !wrote.is_null() {
+            let channel = Arc::new(OutputChannel {
+                state: Mutex::new(OutputShared {
+                    desired: None,
+                    stop: false,
+                    bt_seq: 0,
+                    sent_lightbar: None,
+                }),
+                wake: Condvar::new(),
+                resisted: AtomicU8::new(0),
+            });
+            let raw_handle = handle as usize;
+            let raw_wrote = wrote as usize;
+            let output_len = reports.output;
+            let thread_channel = Arc::clone(&channel);
+            match std::thread::Builder::new()
+                .name("PlayStation pad writer".into())
+                .spawn(move || {
+                    write_loop(raw_handle, raw_wrote, link, output_len, thread_channel)
+                }) {
+                Ok(join) => Some((channel, join)),
+                Err(error) => {
+                    tracing::warn!(%error, "could not start a PlayStation pad writer");
+                    None
+                }
+            }
         } else {
-            Duration::from_millis(8)
+            None
         };
-        let mut last_write: Option<Instant> = None;
         let mut missed_probes = 0u32;
         let mut silent_windows = 0u32;
-        // Clear any leftover adaptive-trigger resistance from a previous
-        // session before the title sets new effects (#1285).
-        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
         let why = 'pad: loop {
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
@@ -1797,45 +2197,8 @@ mod host {
             if event.is_null() {
                 break 'pad "no event";
             }
-            let wanted_triggers = triggers();
-            let lightbar = lightbar();
-            let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            let output_dirty = wanted != sent || wanted_triggers != sent_triggers || need_lightbar;
-            let is_stop = (wanted == (0, 0) && sent != (0, 0))
-                || (wanted_triggers != sent_triggers
-                    && wanted_triggers.left[0] == 0x05
-                    && wanted_triggers.right[0] == 0x05);
-            let throttle_ready = last_write.is_none_or(|t| t.elapsed() >= write_interval);
-            if output_dirty
-                && (throttle_ready || (is_stop && !write_failed))
-                && reports.output > 0
-                && !wrote.is_null()
-            {
-                let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                let report = rumble_report_with_lightbar(
-                    kind,
-                    bluetooth,
-                    reports.output,
-                    wanted.0,
-                    wanted.1,
-                    outgoing_triggers,
-                    lightbar,
-                );
-                let ok = write(handle, wrote, &report);
-                last_write = Some(Instant::now());
-                if ok {
-                    sent = wanted;
-                    sent_triggers = wanted_triggers;
-                    sent_lightbar = lightbar;
-                    write_failed = false;
-                } else if !write_failed && !RELEASING.load(Ordering::Acquire) {
-                    write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad rumble report did not go out"
-                    );
-                }
+            if let Some((channel, _)) = &writer {
+                push_desired(channel, &mut last_desired, wanted);
             }
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
@@ -1925,7 +2288,10 @@ mod host {
             } else {
                 parse(kind, report, bluetooth).map(|mut state| {
                     if kind == Sony::DualSense {
-                        full_press_short_of_end(&mut state);
+                        let flags = writer
+                            .as_ref()
+                            .map_or(0, |(channel, _)| channel.resisted.load(Ordering::Acquire));
+                        full_press_short_of_end_for(&mut state, flags & 1 != 0, flags & 2 != 0);
                     }
                     if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
                         let packets =
@@ -1968,14 +2334,43 @@ mod host {
                 wanted = asked;
             }
         };
+        let (bt_seq, sent_lightbar) = if let Some((channel, join)) = writer {
+            {
+                let mut shared = channel
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                shared.stop = true;
+                channel.wake.notify_all();
+            }
+            // Abort any in-flight overlapped WriteFile so the writer thread exits
+            // promptly before final release reports and `CloseHandle(handle)`.
+            // SAFETY: no `ReadFile` is active and `handle` stays open until after join.
+            unsafe { CancelIoEx(handle, std::ptr::null()) };
+            let _ = join.join();
+            let shared = channel
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (shared.bt_seq, shared.sent_lightbar)
+        } else {
+            (0, None)
+        };
+        let mut sent_exit_release = false;
         if RELEASING.load(Ordering::Acquire) {
             if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
                 pad.releasing = true;
             }
             if reports.output > 0 && !wrote.is_null() {
-                let report =
-                    release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
+                let report = release_report_seq(
+                    kind,
+                    bluetooth,
+                    reports.output,
+                    sent_lightbar.is_some(),
+                    bt_seq,
+                );
                 let _ = write(handle, wrote, &report);
+                sent_exit_release = true;
             }
         }
         tracing::info!(
@@ -1984,11 +2379,13 @@ mod host {
             bluetooth,
             "PlayStation pad disconnected"
         );
-        // Release adaptive triggers before closing the HID handle so resistance
-        // does not stick until the pad is power-cycled (#1285).
-        release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
+        if !sent_exit_release {
+            // Release adaptive triggers before closing the HID handle so resistance
+            // does not stick until the pad is power-cycled (#1285).
+            release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output, bt_seq);
+        }
         on_pad_disconnected(id);
-        // SAFETY: ours, and nothing uses them any more.
+        // SAFETY: ours, and the writer thread was joined above so nothing uses them any more.
         unsafe {
             for event in [event, wrote] {
                 if !event.is_null() {
@@ -2007,6 +2404,7 @@ mod host {
         kind: Sony,
         bluetooth: bool,
         output_len: usize,
+        bt_seq: u8,
     ) {
         if kind != Sony::DualSense || output_len == 0 || wrote.is_null() {
             return;
@@ -2015,7 +2413,15 @@ mod host {
             left: effect_off(),
             right: effect_off(),
         };
-        let report = rumble_report_with_lightbar(kind, bluetooth, output_len, 0, 0, off, None);
+        let report = rumble_report_with_lightbar_seq(
+            kind,
+            bluetooth,
+            output_len,
+            (0, 0),
+            off,
+            None,
+            bt_seq,
+        );
         if !write(handle, wrote, &report) {
             tracing::debug!(
                 pad = kind.name(),
@@ -2143,7 +2549,7 @@ mod tests {
     #[test]
     fn a_trigger_reads_full_a_little_before_its_end() {
         use super::super::PadState;
-        use super::full_press_short_of_end;
+        use super::{FULL_PRESS, full_press_short_of_end};
         let read = |left: u8, right: u8| {
             let mut state = PadState {
                 left_trigger: f32::from(left) / 255.0,
@@ -2154,19 +2560,193 @@ mod tests {
             (state.left_trigger, state.right_trigger)
         };
 
-        // The L2 that stalled the title's prompts (243-249 of 255), and the
-        // trigger's own end.
-        assert_eq!(read(243, 255), (1.0, 1.0));
+        // Raw >= 235/255 (~0.9216 >= 0.92) reaches 1.0, including the L2 range
+        // (243-249) that previously stalled prompts.
+        assert_eq!(read(235, 255), (1.0, 1.0));
         assert_eq!(read(249, 243), (1.0, 1.0));
-        // Proportional below the full point, and at rest stays at rest.
-        let (short, rest) = read(242, 0);
+        // Proportional below the full point (234/255 < 0.92), and at rest stays at rest.
+        let (short, rest) = read(234, 0);
         assert!(
-            short < 1.0 && (short - 242.0 / 255.0 / 0.95).abs() < 1e-6,
+            short < 1.0 && (short - 234.0 / 255.0 / FULL_PRESS).abs() < 1e-6,
             "{short}"
         );
         assert_eq!(rest, 0.0);
         let (half, _) = read(121, 0);
-        assert!((half - 121.0 / 255.0 / 0.95).abs() < 1e-6, "{half}");
+        assert!((half - 121.0 / 255.0 / FULL_PRESS).abs() < 1e-6, "{half}");
+    }
+
+    #[test]
+    fn resisted_triggers_use_lower_full_press_threshold_independently() {
+        use super::super::PadState;
+        use super::{
+            FULL_PRESS, FULL_PRESS_RESISTED, effect_off, full_press_short_of_end_for,
+            trigger_resisted,
+        };
+
+        // Active resistance modes vs non-resisted states (including startup sentinel).
+        assert!(trigger_resisted([0x21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(trigger_resisted([0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(trigger_resisted([0x26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!trigger_resisted([0x00; 11]));
+        assert!(!trigger_resisted(effect_off()));
+        assert!(!trigger_resisted([0xFF; 11]));
+
+        // Left resisted (0.85 -> raw >= 217 reaches 1.0), right unresisted (0.92).
+        let mut state = PadState {
+            left_trigger: 217.0 / 255.0,
+            right_trigger: 217.0 / 255.0,
+            ..PadState::default()
+        };
+        full_press_short_of_end_for(&mut state, true, false);
+        assert_eq!(state.left_trigger, 1.0);
+        assert!(
+            state.right_trigger < 1.0
+                && (state.right_trigger - 217.0 / 255.0 / FULL_PRESS).abs() < 1e-6
+        );
+
+        // Just below the resisted threshold (216/255 < 0.85) stays proportional.
+        let mut state = PadState {
+            left_trigger: 216.0 / 255.0,
+            right_trigger: 217.0 / 255.0,
+            ..PadState::default()
+        };
+        full_press_short_of_end_for(&mut state, true, true);
+        assert!(
+            state.left_trigger < 1.0
+                && (state.left_trigger - 216.0 / 255.0 / FULL_PRESS_RESISTED).abs() < 1e-6
+        );
+        assert_eq!(state.right_trigger, 1.0);
+    }
+
+    #[test]
+    fn is_stop_and_retry_backoff_cover_single_trigger_release_and_write_failure() {
+        use std::time::Duration;
+        use super::{
+            Triggers, WRITE_RETRY_BACKOFF, is_stop_transition, output_write_due,
+            resolve_trigger_transition,
+        };
+
+        let left_res = [0x21, 0xFF, 0x03, 0, 0, 0, 0, 0, 0, 0, 0];
+        let right_wep = [0x25, 0x44, 0x00, 0x07, 0, 0, 0, 0, 0, 0, 0];
+        let both = Triggers {
+            left: left_res,
+            right: right_wep,
+        };
+        let only_right = Triggers {
+            left: [0; 11],
+            right: right_wep,
+        };
+
+        // Releasing L2 alone while R2 stays active produces outgoing left=0x05 -> fast-path stop.
+        let outgoing = resolve_trigger_transition(both, only_right);
+        assert_eq!(outgoing.left[0], 0x05);
+        assert!(is_stop_transition((0, 0), (0, 0), both, only_right, outgoing));
+
+        // Releasing R2 alone also triggers fast-path stop.
+        let only_left = Triggers {
+            left: left_res,
+            right: [0; 11],
+        };
+        let outgoing_r = resolve_trigger_transition(both, only_left);
+        assert_eq!(outgoing_r.right[0], 0x05);
+        assert!(is_stop_transition((0, 0), (0, 0), both, only_left, outgoing_r));
+
+        // Rumble stop triggers fast-path stop; rumble start or active->active trigger change does not.
+        let idle = Triggers::default();
+        assert!(is_stop_transition((0x8000, 0), (0, 0), idle, idle, idle));
+        assert!(!is_stop_transition((0, 0), (0x8000, 0), idle, idle, idle));
+        assert!(!is_stop_transition(
+            (0, 0),
+            (0, 0),
+            only_left,
+            both,
+            resolve_trigger_transition(only_left, both),
+        ));
+
+        // Throttle & 500 ms failure backoff behavior.
+        let bt_interval = Duration::from_millis(33);
+        assert!(!output_write_due(false, true, false, None, bt_interval));
+        assert!(output_write_due(
+            true,
+            true,
+            false,
+            Some(Duration::from_millis(2)),
+            bt_interval
+        ));
+        assert!(!output_write_due(
+            true,
+            false,
+            false,
+            Some(Duration::from_millis(10)),
+            bt_interval
+        ));
+        assert!(output_write_due(
+            true,
+            false,
+            false,
+            Some(bt_interval),
+            bt_interval
+        ));
+        // After a write failure, even a stop waits the full 500 ms retry backoff.
+        assert!(!output_write_due(
+            true,
+            true,
+            true,
+            Some(Duration::from_millis(33)),
+            bt_interval
+        ));
+        assert!(!output_write_due(
+            true,
+            true,
+            true,
+            Some(WRITE_RETRY_BACKOFF - Duration::from_millis(1)),
+            bt_interval
+        ));
+        assert!(output_write_due(
+            true,
+            true,
+            true,
+            Some(WRITE_RETRY_BACKOFF),
+            bt_interval
+        ));
+    }
+
+    #[test]
+    fn dualsense_bluetooth_reports_carry_monotonic_4bit_sequence_and_valid_crc() {
+        for (seq, expected_byte1) in [(0u8, 0x00u8), (1, 0x10), (15, 0xF0), (16, 0x00), (19, 0x30)]
+        {
+            let r = rumble_report_with_lightbar_seq(
+                Sony::DualSense,
+                true,
+                547,
+                (0x8000, 0x4000),
+                Triggers::default(),
+                None,
+                seq,
+            );
+            assert_eq!(r[0], 0x31);
+            assert_eq!(r[1], expected_byte1, "seq {seq}");
+            let crc = crc32(&[&[0xA2], &r[..74]]);
+            assert_eq!(&r[74..78], &crc.to_le_bytes());
+
+            let rel = release_report_seq(Sony::DualSense, true, 547, false, seq);
+            assert_eq!(rel[1], expected_byte1, "release seq {seq}");
+            let rel_crc = crc32(&[&[0xA2], &rel[..74]]);
+            assert_eq!(&rel[74..78], &rel_crc.to_le_bytes());
+        }
+
+        // DualShock 4 Bluetooth keeps 0xC0 in r[1] regardless of bt_seq.
+        let ds4 = rumble_report_with_lightbar_seq(
+            Sony::DualShock4,
+            true,
+            547,
+            (0x8000, 0),
+            Triggers::default(),
+            None,
+            7,
+        );
+        assert_eq!(ds4[0], 0x11);
+        assert_eq!(ds4[1], 0xC0);
     }
 
     /// An effect the title keeps on one trigger leaves the other trigger
@@ -2248,19 +2828,19 @@ mod tests {
         let mut owners = [u64::MAX; super::super::PADS];
         let a = PadState { buttons: A, ..PadState::default() };
         let b = PadState { buttons: B, ..PadState::default() };
-        let poll = |owners: &mut [u64; super::super::PADS], pads: &[(u64, PadState)]| {
+        let poll = |owners: &mut [u64; super::super::PADS], pads: &[(u64, u32, PadState)]| {
             // Slot 0 belongs to XInput. The native poll publishes each HID
             // owner's ID for the rumble callback before asking the next slot.
             for slot in 1..owners.len() {
                 owners[slot] = hid_for_slot(slot, pads, |i| owners[i])
-                    .map_or(u64::MAX, |(id, _)| id);
+                    .map_or(u64::MAX, |(id, _, _)| id);
             }
             *owners
         };
-        assert_eq!(poll(&mut owners, &[(7, a), (8, b)]), [u64::MAX, 7, 8, u64::MAX]);
-        assert_eq!(poll(&mut owners, &[(8, b)]), [u64::MAX, u64::MAX, 8, u64::MAX]);
-        assert_eq!(poll(&mut owners, &[(8, b), (9, a)]), [u64::MAX, 9, 8, u64::MAX]);
-        assert_eq!(poll(&mut owners, &[(9, a), (8, b)]), [u64::MAX, 9, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(7, 1, a), (8, 1, b)]), [u64::MAX, 7, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(8, 2, b)]), [u64::MAX, u64::MAX, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(8, 3, b), (9, 1, a)]), [u64::MAX, 9, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(9, 2, a), (8, 4, b)]), [u64::MAX, 9, 8, u64::MAX]);
     }
 
     #[test]
@@ -2268,14 +2848,14 @@ mod tests {
         let mut owners = [u64::MAX, 7, 8, 9];
         let pressed = PadState { buttons: A, ..PadState::default() };
         let other = PadState::default();
-        let pads = [(7, other), (8, other), (9, pressed)];
+        let pads = [(7, 1, other), (8, 1, other), (9, 2, pressed)];
         // XInput moved from slot 0 to slot 3 between polls.
         let xinput = read_xinput_slots(
             |slot| (slot == 3).then_some(other),
             |slot| owners[slot] = u64::MAX,
         );
         let readings = std::array::from_fn(|slot| xinput[slot].or_else(|| {
-            let (id, state) = hid_for_slot(slot, &pads, |i| owners[i])?;
+            let (id, _, state) = hid_for_slot(slot, &pads, |i| owners[i])?;
             owners[slot] = id;
             Some(state)
         }));
@@ -2717,7 +3297,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn pads() -> Vec<(u64, PadState)> {
+    fn pads() -> Vec<(u64, u32, PadState)> {
         let mut out = Vec::new();
         pads_into(&mut out);
         out
@@ -3015,7 +3595,7 @@ mod tests {
         while pads().is_empty() && found.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        let ids: Vec<u64> = pads().iter().map(|&(id, _)| id).collect();
+        let ids: Vec<u64> = pads().iter().map(|&(id, _, _)| id).collect();
         eprintln!("PlayStation pads: {ids:?}");
         for &id in &ids {
             rumble(id, 0xFFFF, 0x8000);
@@ -3033,7 +3613,7 @@ mod tests {
         while Instant::now() < end {
             let now = pads();
             if now != last {
-                for (id, pad) in &now {
+                for (id, _, pad) in &now {
                     eprintln!(
                         "pad {id}: buttons {:#06x} lt {:.2} rt {:.2} left ({:.2}, {:.2}) right ({:.2}, {:.2})",
                         pad.buttons,

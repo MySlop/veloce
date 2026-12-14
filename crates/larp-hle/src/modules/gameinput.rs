@@ -205,9 +205,13 @@ const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
-/// Readings kept per device for next/previous lookups.
-const HISTORY: usize = 32;
+/// Readings kept per device for next/previous lookups (1.02 s at 8 ms poll).
+const HISTORY: usize = 128;
 const POLL: Duration = Duration::from_millis(8);
+/// How long an unread physical-pad rising button press stays latched across polls
+/// so a brief tap between the title's 30 FPS `GetCurrentReading` calls is never
+/// dropped (e.g. tapping Cross/X while holding L2 on DualSense Bluetooth).
+const PAD_TAP_KEEP_US: u64 = 200_000;
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -1190,6 +1194,12 @@ struct Slot {
     connected: bool,
     sequence: u64,
     history: VecDeque<Ref>,
+    /// Physical pad buttons held on the previous poll (slots `0..PADS` only).
+    last_buttons: u32,
+    /// Rising-edge physical pad buttons not yet observed by `current_reading`.
+    unseen_presses: u32,
+    /// Timestamp (us) when `unseen_presses` expires if unread.
+    unseen_expires: u64,
 }
 
 struct State {
@@ -1394,6 +1404,11 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+            for slot in &mut self.slots[..PADS] {
+                slot.last_buttons = 0;
+                slot.unseen_presses = 0;
+                slot.unseen_expires = 0;
+            }
         } else if !keys.is_empty() {
             mouse::note_kbm_activity();
         }
@@ -1430,13 +1445,33 @@ impl State {
         &mut self,
         devices: &[Device; DEVICES],
         index: usize,
-        value: Option<Value>,
+        mut value: Option<Value>,
         now: u64,
         events: &mut Vec<Event>,
     ) {
         let slot = &mut self.slots[index];
         let was = slot.connected;
         slot.connected = value.is_some();
+        if index < PADS {
+            match &mut value {
+                Some(Value::Pad(pad)) => {
+                    let rising = pad.buttons & !slot.last_buttons;
+                    slot.last_buttons = pad.buttons;
+                    if rising != 0 {
+                        slot.unseen_presses |= rising;
+                        slot.unseen_expires = now.saturating_add(PAD_TAP_KEEP_US);
+                    } else if slot.unseen_presses != 0 && now >= slot.unseen_expires {
+                        slot.unseen_presses = 0;
+                    }
+                    pad.buttons |= slot.unseen_presses;
+                }
+                _ => {
+                    slot.last_buttons = 0;
+                    slot.unseen_presses = 0;
+                    slot.unseen_expires = 0;
+                }
+            }
+        }
         if let Some(value) = value
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
@@ -1609,7 +1644,14 @@ extern "system" fn current_reading(
         _ => None,
     });
     let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
+    if result == S_OK
+        && let Some((slot, pad)) = seen
+    {
+        state.taps[slot].read(pad);
+        if slot < PADS {
+            state.slots[slot].unseen_presses &= !pad.buttons;
+        }
+    }
     result
 }
 
@@ -2183,11 +2225,23 @@ mod host {
     /// Native PlayStation HID pad IDs currently assigned to each slot.
     static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
 
-    fn ps_slot(slot: usize, id: u64) {
+    /// Updates `slot`'s native PlayStation HID owner; returns `true` if the owner changed.
+    fn ps_slot(slot: usize, id: u64) -> bool {
         if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
             ACTIVITY.gone(slot);
             PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
+            true
+        } else {
+            false
         }
+    }
+
+    /// Encodes a PlayStation HID `PadState` in [`Packets::down`]'s layout (XInput
+    /// button bits in the low 16 bits, left/right trigger >= 0.5 at bits 16/17).
+    fn ps_down(pad: &PadState) -> u32 {
+        u32::from(xinput_buttons(pad.buttons))
+            | (u32::from(pad.left_trigger >= 0.5) << 16)
+            | (u32::from(pad.right_trigger >= 0.5) << 17)
     }
 
     fn xinput_state(slot: usize, packets: &mut Packets) -> Option<XINPUT_STATE> {
@@ -2210,7 +2264,7 @@ mod host {
     pub(super) struct Host {
         xinput: [Option<XINPUT_STATE>; PADS],
         packets: Packets,
-        ps_cache: Vec<(u64, PadState)>,
+        ps_cache: Vec<(u64, u32, PadState)>,
     }
 
     impl Source for Host {
@@ -2234,10 +2288,16 @@ mod host {
                 } else {
                     super::playstation::pads_into(&mut self.ps_cache);
                 }
+                let mut released = [false; PADS];
                 self.xinput = super::playstation::read_xinput_slots(
                     |i| xinput_state(i, &mut self.packets),
-                    |i| ps_slot(i, u64::MAX),
+                    |i| released[i] = ps_slot(i, u64::MAX),
                 );
+                for (i, was_ps) in released.into_iter().enumerate() {
+                    if was_ps {
+                        self.packets.gone(i);
+                    }
+                }
             }
             // Publish readings in slot order so automatic button prompts follow
             // the same input when both kinds of pad are active in one poll.
@@ -2249,18 +2309,22 @@ mod host {
                 self.packets.read(slot, state.dwPacketNumber, down, &pad);
                 return Some(pad);
             }
-            if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, &self.ps_cache, |i| {
-                PS_SLOT_IDS[i].load(Ordering::Relaxed)
-            }) {
-                ps_slot(slot, ps_id);
-                observe_host_pad(slot, &ps_pad);
-                if ps_pad.pressed() {
-                    note_input(LastInput::PlayStationPad);
-                    mouse::note_pad_activity();
+            if let Some((ps_id, ps_packet, ps_pad)) = super::playstation::hid_for_slot(
+                slot,
+                &self.ps_cache,
+                |i| PS_SLOT_IDS[i].load(Ordering::Relaxed),
+            ) {
+                if ps_slot(slot, ps_id) {
+                    self.packets.gone(slot);
                 }
+                let down = ps_down(&ps_pad);
+                self.packets
+                    .read_as(slot, ps_packet, down, &ps_pad, LastInput::PlayStationPad);
                 return Some(ps_pad);
             }
-            ps_slot(slot, u64::MAX);
+            if ps_slot(slot, u64::MAX) {
+                self.packets.gone(slot);
+            }
             None
         }
 
@@ -2328,6 +2392,237 @@ mod host {
                 [b'A', b'B', b'Z']
             );
             assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
+        }
+
+        #[test]
+        fn playstation_hid_packets_set_host_pad_used_and_last_input() {
+            let _guard = mouse::INPUT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            struct RestoreGlobals {
+                host_pad_used: bool,
+                last_input: u8,
+            }
+            impl Drop for RestoreGlobals {
+                fn drop(&mut self) {
+                    HOST_PAD_USED.store(self.host_pad_used, Ordering::Relaxed);
+                    LAST_INPUT.store(self.last_input, Ordering::Relaxed);
+                    ACTIVITY.gone(0);
+                    mouse::note_kbm_activity();
+                }
+            }
+            let _restore = RestoreGlobals {
+                host_pad_used: HOST_PAD_USED.swap(false, Ordering::Relaxed),
+                last_input: LAST_INPUT.swap(0, Ordering::Relaxed),
+            };
+
+            let l2_cross = PadState {
+                buttons: A,
+                left_trigger: 1.0,
+                ..Default::default()
+            };
+            let down = ps_down(&l2_cross);
+            assert_eq!(down, u32::from(xinput_buttons(A)) | (1 << 16));
+
+            let mut packets = Packets::default();
+            packets.read_as(0, 1, down, &l2_cross, LastInput::PlayStationPad);
+            assert!(HOST_PAD_USED.load(Ordering::Relaxed));
+            assert_eq!(last_input(), Some(LastInput::PlayStationPad));
+            assert_eq!(packets.packet[0], Some(1));
+            assert_eq!(packets.down[0], down);
+
+            packets.gone(0);
+            assert_eq!(packets.packet[0], None);
+        }
+
+        struct DummySource;
+        impl Source for DummySource {
+            fn pad(&mut self, _slot: usize) -> Option<PadState> {
+                None
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                Vec::new()
+            }
+            fn rumbler(&self) -> Rumbler {
+                Box::new(|_, _, _| {})
+            }
+        }
+
+        #[test]
+        fn physical_pad_unseen_presses_survive_short_tap_clear_on_read_expire_and_clear_on_blocked()
+        {
+            let _guard = mouse::INPUT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let hub = Hub::new(Box::new(DummySource));
+            let mut events = Vec::new();
+            let l2 = PadState {
+                left_trigger: 1.0,
+                ..Default::default()
+            };
+            let l2_cross = PadState {
+                buttons: A,
+                left_trigger: 1.0,
+                ..Default::default()
+            };
+
+            // Connect slot 0 holding L2, then briefly tap and release Cross before title reads.
+            {
+                let mut state = hub.state();
+                state.update(&hub.devices, 0, Some(Value::Pad(l2)), 10_000, &mut events);
+                state.update(
+                    &hub.devices,
+                    0,
+                    Some(Value::Pad(l2_cross)),
+                    18_000,
+                    &mut events,
+                );
+                assert_eq!(state.slots[0].unseen_presses, A);
+                // Released 8 ms later while stick also moves: Cross stays latched in newest reading.
+                let released_moved = PadState {
+                    left_trigger: 1.0,
+                    left_x: 0.5,
+                    ..Default::default()
+                };
+                state.update(
+                    &hub.devices,
+                    0,
+                    Some(Value::Pad(released_moved)),
+                    26_000,
+                    &mut events,
+                );
+                assert_eq!(state.slots[0].unseen_presses, A);
+            }
+
+            // Title calls current_reading: sees Cross down + fresh analog, and clears unseen_presses.
+            let mut raw_reading: *const c_void = std::ptr::null();
+            assert_eq!(
+                current_reading(&hub.object, GAMEPAD_KIND, &hub.devices[0], &mut raw_reading),
+                S_OK
+            );
+            let mut observed = PadState::default();
+            assert!(gamepad_state(raw_reading.cast(), &mut observed));
+            reading_release(raw_reading.cast());
+            assert_eq!(observed.buttons, A);
+            assert_eq!(observed.left_trigger, 1.0);
+            assert_eq!(observed.left_x, 0.5);
+            assert_eq!(hub.state().slots[0].unseen_presses, 0);
+
+            // Next poll with Cross released publishes buttons == 0 cleanly (no sticking).
+            {
+                let mut state = hub.state();
+                state.update(&hub.devices, 0, Some(Value::Pad(l2)), 34_000, &mut events);
+                match state.slots[0].history.back().map(|r| &r.value) {
+                    Some(Value::Pad(p)) => assert_eq!(p.buttons, 0),
+                    _ => panic!("expected pad reading"),
+                }
+            }
+
+            // Unread press expires after PAD_TAP_KEEP_US (200 ms).
+            {
+                let mut state = hub.state();
+                let x_down = PadState {
+                    buttons: X,
+                    ..Default::default()
+                };
+                state.update(
+                    &hub.devices,
+                    0,
+                    Some(Value::Pad(x_down)),
+                    100_000,
+                    &mut events,
+                );
+                state.update(&hub.devices, 0, Some(Value::Pad(l2)), 108_000, &mut events);
+                assert_eq!(state.slots[0].unseen_presses, X);
+                state.update(
+                    &hub.devices,
+                    0,
+                    Some(Value::Pad(l2)),
+                    100_000 + PAD_TAP_KEEP_US - 1,
+                    &mut events,
+                );
+                assert_eq!(state.slots[0].unseen_presses, X);
+                state.update(
+                    &hub.devices,
+                    0,
+                    Some(Value::Pad(l2)),
+                    100_000 + PAD_TAP_KEEP_US,
+                    &mut events,
+                );
+                assert_eq!(state.slots[0].unseen_presses, 0);
+                match state.slots[0].history.back().map(|r| &r.value) {
+                    Some(Value::Pad(p)) => assert_eq!(p.buttons, 0),
+                    _ => panic!("expected pad reading"),
+                }
+            }
+
+            // Disconnect clears latch and last_buttons.
+            {
+                let mut state = hub.state();
+                state.update(
+                    &hub.devices,
+                    0,
+                    Some(Value::Pad(PadState {
+                        buttons: B,
+                        ..Default::default()
+                    })),
+                    400_000,
+                    &mut events,
+                );
+                assert_eq!(state.slots[0].unseen_presses, B);
+                state.update(&hub.devices, 0, None, 408_000, &mut events);
+                assert_eq!(state.slots[0].unseen_presses, 0);
+                assert_eq!(state.slots[0].last_buttons, 0);
+            }
+
+            // Blocking input (F10 / trainer open) clears any pending physical latch so menu presses never leak.
+            {
+                let mut state = hub.state();
+                let y_down = PadState {
+                    buttons: Y,
+                    ..Default::default()
+                };
+                state.update(
+                    &hub.devices,
+                    0,
+                    Some(Value::Pad(y_down)),
+                    500_000,
+                    &mut events,
+                );
+                assert_eq!(state.slots[0].unseen_presses, Y);
+                let _ = state.poll(
+                    &hub.devices,
+                    [Some(y_down), None, None, None],
+                    Vec::new(),
+                    true,
+                );
+                assert_eq!(state.slots[0].unseen_presses, 0);
+                assert_eq!(state.slots[0].last_buttons, 0);
+                match state.slots[0].history.back().map(|r| &r.value) {
+                    Some(Value::Pad(p)) => assert_eq!(p.buttons, 0),
+                    _ => panic!("expected pad reading"),
+                }
+            }
+
+            // History retains up to HISTORY (128) readings without premature eviction.
+            {
+                let mut state = hub.state();
+                for i in 0..(HISTORY + 4) {
+                    let pad = PadState {
+                        left_x: i as f32 / (HISTORY + 4) as f32,
+                        ..Default::default()
+                    };
+                    state.update(
+                        &hub.devices,
+                        1,
+                        Some(Value::Pad(pad)),
+                        600_000 + i as u64 * 8_000,
+                        &mut events,
+                    );
+                }
+                assert_eq!(state.slots[1].history.len(), 128);
+                assert_eq!(state.slots[1].history.len(), HISTORY);
+            }
         }
     }
 

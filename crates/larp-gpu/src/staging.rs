@@ -25,7 +25,7 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -40,7 +40,47 @@ const IDLE_MS: u64 = 30_000;
 /// Recycled 16 MiB upload arenas kept warm alongside `current` (zero VRAM cost
 /// on native Windows) so streaming bursts rotate arenas without mid-frame
 /// `CreateCommittedResource` / `CreateHeap` stalls.
-const SPARE_ARENAS: usize = 2;
+const SPARE_ARENAS: usize = 4;
+
+/// Highest contiguous submission number whose upload-queue (`copy_queue` /
+/// `scatter_queue`, plus any graphics-inline upload) copies have all completed
+/// on the GPU. Optional accelerator updated by `crate::host` via
+/// [`note_upload_finished`]; defaults to `0` so [`effective_finished`] always
+/// falls back soundly to `crate::host::finished()`.
+static UPLOAD_FINISHED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn advance_finished(slot: &AtomicU64, submission: u64) {
+    slot.fetch_max(submission, Ordering::Release);
+}
+
+#[inline]
+fn max_finished(host_finished: u64, upload_finished: u64) -> u64 {
+    host_finished.max(upload_finished)
+}
+
+/// Records that all GPU queues reading staging upload arenas for submissions up
+/// to and including `submission` (copy queue, scatter queue, and any inline
+/// graphics-queue upload) have completed on the GPU.
+///
+/// Monotonic: older values are ignored. Safe to leave uncalled (falls back to
+/// `crate::host::finished()`).
+#[allow(dead_code)]
+pub(crate) fn note_upload_finished(submission: u64) {
+    advance_finished(&UPLOAD_FINISHED, submission);
+}
+
+/// Highest submission number whose staging upload arenas are guaranteed idle
+/// across every GPU queue, combining `host_finished` with [`UPLOAD_FINISHED`].
+#[inline]
+pub(crate) fn effective_finished_submission(host_finished: u64) -> u64 {
+    max_finished(host_finished, UPLOAD_FINISHED.load(Ordering::Acquire))
+}
+
+#[inline]
+fn effective_finished() -> u64 {
+    effective_finished_submission(crate::host::finished())
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -178,7 +218,7 @@ impl Staging {
         }
         let piece = Self::piece(len);
         if !self.has_room(piece) {
-            let finished = crate::host::finished();
+            let finished = effective_finished();
             let free = self
                 .arenas
                 .iter()
@@ -259,7 +299,7 @@ impl Staging {
         }
         let piece = Self::piece(len);
         if !self.has_room(piece) {
-            let finished = crate::host::finished();
+            let finished = effective_finished();
             let free = self
                 .arenas
                 .iter()
@@ -347,7 +387,7 @@ impl Staging {
     /// recycled arenas warm for burst rotation. The caller drops the returned
     /// buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        self.trim_keeping(finished, now, SPARE_ARENAS)
+        self.trim_keeping(effective_finished_submission(finished), now, SPARE_ARENAS)
     }
 
     fn trim_keeping(&mut self, finished: u64, now: u64, keep_spares: usize) -> Vec<ID3D12Resource> {
@@ -418,21 +458,12 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let comm_probe = crate::perflog::is_enabled().then(|| (crate::heaps::placed_on_thread(), Instant::now()));
         let (buffer, data) = allocate_staging(
             crate::host::on_wine(),
             || crate::cardmem::may_place(bytes),
             || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
             || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
         )?;
-        // Only record committed-resource allocation time when the buffer did not
-        // come from a placed `heaps::Bucket::Upload` slice (whose `CreateHeap` is
-        // already attributed via `perflog::note_bucket_alloc_us`).
-        if let Some((placed_before, t0)) = comm_probe
-            && crate::heaps::placed_on_thread() == placed_before
-        {
-            crate::perflog::note_comm_alloc_us(t0.elapsed().as_micros() as u64);
-        }
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
@@ -552,46 +583,72 @@ mod tests {
 
     #[test]
     fn trim_keeps_warm_spares_and_releases_only_expired_excess() {
-        // 5 arenas: index 4 is current; indices 0..4 are non-current spares.
+        assert_eq!(SPARE_ARENAS, 4);
+        // 7 arenas: index 6 is current; indices 0..6 are non-current (5 reusable + 1 in use).
         let mut usages = vec![
             Some(Usage { waiting: 0, sent_in: 5, idle_since: Some(0) }),
             Some(Usage { waiting: 0, sent_in: 6, idle_since: Some(5_000) }),
-            Some(Usage { waiting: 0, sent_in: 7, idle_since: Some(20_000) }),
-            Some(Usage { waiting: 1, sent_in: 8, idle_since: None }), // still in use
-            Some(Usage { waiting: 0, sent_in: 9, idle_since: None }), // current
+            Some(Usage { waiting: 0, sent_in: 7, idle_since: Some(10_000) }),
+            Some(Usage { waiting: 0, sent_in: 8, idle_since: Some(15_000) }),
+            Some(Usage { waiting: 0, sent_in: 9, idle_since: Some(20_000) }),
+            Some(Usage { waiting: 1, sent_in: 10, idle_since: None }), // still in use
+            Some(Usage { waiting: 0, sent_in: 11, idle_since: None }), // current
         ];
         // Before `IDLE_MS` for oldest excess (index 0): nothing expires.
         assert!(
             select_expired_spares(
                 usages.iter_mut().enumerate().map(|(i, u)| (i, u.as_mut())),
-                Some(4),
-                10,
+                Some(6),
+                12,
                 IDLE_MS - 1,
                 SPARE_ARENAS,
             )
             .is_empty()
         );
-        // At `IDLE_MS`: 3 reusable spares (0, 1, 2) > SPARE_ARENAS (2) -> oldest (0) expires.
+        // At `IDLE_MS`: 5 reusable spares (0..5) > SPARE_ARENAS (4) -> oldest (0) expires.
         let expired = select_expired_spares(
             usages.iter_mut().enumerate().map(|(i, u)| (i, u.as_mut())),
-            Some(4),
-            10,
+            Some(6),
+            12,
             IDLE_MS,
             SPARE_ARENAS,
         );
         assert_eq!(expired, vec![0]);
         usages[0] = None;
 
-        // Remaining 2 reusable spares (1, 2) == SPARE_ARENAS -> kept warm indefinitely.
+        // Remaining 4 reusable spares (1..5) == SPARE_ARENAS -> kept warm indefinitely.
         assert!(
             select_expired_spares(
                 usages.iter_mut().enumerate().map(|(i, u)| (i, u.as_mut())),
-                Some(4),
-                10,
+                Some(6),
+                12,
                 IDLE_MS * 10,
                 SPARE_ARENAS,
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn upload_finished_watermark_advances_monotonically_and_falls_back_to_host() {
+        let slot = AtomicU64::new(0);
+        // Before any upload-fence update, falls back strictly to `host_finished`.
+        assert_eq!(max_finished(42, slot.load(Ordering::Acquire)), 42);
+
+        // Upload fence ahead of graphics submission lets finished upload arenas recycle early.
+        advance_finished(&slot, 50);
+        assert_eq!(max_finished(42, slot.load(Ordering::Acquire)), 50);
+
+        // Stale/older values never move the watermark backwards.
+        advance_finished(&slot, 45);
+        assert_eq!(slot.load(Ordering::Acquire), 50);
+
+        // Host graphics completion past upload watermark still wins.
+        assert_eq!(max_finished(60, slot.load(Ordering::Acquire)), 60);
+
+        // Arena waiting on submission 48 is reusable once upload watermark reaches 50.
+        let usage = Usage { waiting: 0, sent_in: 48, idle_since: None };
+        assert!(!usage.reusable(42));
+        assert!(usage.reusable(max_finished(42, slot.load(Ordering::Acquire))));
     }
 }
