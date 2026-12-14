@@ -1,8 +1,14 @@
-# Veloce
+<p align="center">
+  <img src="docs/assets/veloce-logo.png" alt="Veloce" width="200" />
+</p>
 
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
-[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6.svg)](#building-from-source)
-[![Graphics: Direct3D 12](https://img.shields.io/badge/graphics-Direct3D%2012%20%7C%20DXR-76B900.svg)](#key-engineering-changes)
+<h1 align="center">Veloce</h1>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later" /></a>
+  <a href="#building-from-source"><img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6.svg" alt="Platform: Windows x64" /></a>
+  <a href="#key-engineering-changes"><img src="https://img.shields.io/badge/graphics-Direct3D%2012%20%7C%20DXR-76B900.svg" alt="Graphics: Direct3D 12" /></a>
+</p>
 
 **Veloce** is a performance-focused Windows x64 fork of the **`larp`** Xbox Series (Scarlett) GDK compatibility layer (`d3d12_xs` / `xgameruntime` + RDNA2-to-DXIL shader translation).
 
